@@ -14,7 +14,7 @@
 // Gotchas: GitHub is read with the `gh` CLI on the bb server host.
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { parsePrRef, statusOf, type TrackedPr } from "./server/core.ts";
+import { parseItemRef, statusOf, type ItemKind, type TrackedPr } from "./server/core.ts";
 import { createGitHub } from "./server/github.ts";
 import { createHistory, type HistoryRow } from "./server/history.ts";
 import { REPORT_TOOL } from "./server/prompt.ts";
@@ -58,7 +58,14 @@ export const rpcContract = defineRpcContract({
   prs_scan: {
     input: z.null(),
     output: z.object({
-      prs: z.array(z.object({ owner: z.string(), repo: z.string(), number: z.number(), title: z.string(), url: z.string() })),
+      prs: z.array(z.object({
+        owner: z.string(),
+        repo: z.string(),
+        number: z.number(),
+        kind: z.enum(["pr", "issue"]),
+        title: z.string(),
+        url: z.string(),
+      })),
     }),
   },
 });
@@ -74,7 +81,8 @@ const DEFAULT_FIXES = [
 ].join("\n");
 
 function line(pr: TrackedPr): string {
-  return `${statusOf(pr).padEnd(17)} ${pr.id}  ${pr.title}`;
+  const kind = pr.kind === "issue" ? "issue" : "pr   ";
+  return `${statusOf(pr).padEnd(17)} ${kind}  ${pr.id}  ${pr.title}`;
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -112,7 +120,13 @@ export default async function plugin(bb: BbPluginApi) {
     harvestLinks: {
       type: "boolean",
       label: "Pick up PR links from conversations",
-      description: "Adds your own open PRs that an agent links in a reply, in case it forgot to register them.",
+      description: "Adds your own open PRs and issues that an agent links in a reply, into Inbox.",
+      default: true,
+    },
+    autoDiscover: {
+      type: "boolean",
+      label: "Auto-add new GitHub PRs and issues to Inbox",
+      description: "On each poll, adds open PRs and issues you created since enabling this into Inbox (paused until you decide).",
       default: true,
     },
     archiveOnMerge: {
@@ -166,6 +180,7 @@ export default async function plugin(bb: BbPluginApi) {
       providerId: s.providerId,
       model: s.model,
       harvestLinks: s.harvestLinks,
+      autoDiscover: s.autoDiscover,
       archiveOnMerge: s.archiveOnMerge,
       repoProjects: s.repoProjects,
       sidebarThreads: (["never", "needs-you", "always"].includes(s.sidebarThreads) ? s.sidebarThreads : "needs-you") as EngineSettings["sidebarThreads"],
@@ -186,14 +201,15 @@ export default async function plugin(bb: BbPluginApi) {
     ref: string,
     addedBy: TrackedPr["addedBy"],
     origin?: { threadId: string | null; projectId: string | null },
+    defaultKind: ItemKind = "pr",
   ) {
-    const parsed = parsePrRef(ref);
-    if (parsed === null) throw new Error(`"${ref}" is not a GitHub pull request URL or owner/repo#number.`);
+    const parsed = parseItemRef(ref, defaultKind);
+    if (parsed === null) throw new Error(`"${ref}" is not a GitHub pull request or issue URL or owner/repo#number.`);
     return shepherd.add(parsed, addedBy, origin);
   }
 
   async function lookup(input: string) {
-    const parsed = parsePrRef(input);
+    const parsed = parseItemRef(input);
     return shepherd.find(parsed === null ? input : `${parsed.owner}/${parsed.repo}#${parsed.number}`);
   }
 
@@ -265,28 +281,48 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.registerTool({
+    name: "shepherd_add_issue",
+    description:
+      "Register a GitHub issue you raised with the Shepherd so changes are triaged and replies are flagged as Needs you. Accepts an issue URL or owner/repo#number.",
+    instructions:
+      "Whenever you open a GitHub issue (with `gh issue create` or any other way), call `shepherd_add_issue` with its URL right away, without asking: the user wants every issue they raise listed in the Shepherd panel, where they turn tracking on per issue.",
+    presentation: { label: { pending: "Adding issue to the Shepherd", completed: "Added issue to the Shepherd" } },
+    parameters: z.object({ issue: z.string().describe("Issue URL, e.g. https://github.com/owner/repo/issues/12, or owner/repo#12") }),
+    async execute({ issue }, { threadId, projectId }) {
+      try {
+        const result = await addFromText(issue, "tool", { threadId, projectId }, "issue");
+        return result.added
+          ? `Listed issue ${result.pr.id} in the Shepherd panel. Tracking stays off until the user turns it on there.`
+          : `The Shepherd already lists ${result.pr.id}.`;
+      } catch (cause) {
+        return failure(cause);
+      }
+    },
+  });
+
+  bb.agents.registerTool({
     name: "shepherd_list",
-    description: "List the pull requests the Shepherd watches, with their status.",
-    presentation: { label: { pending: "Listing shepherded PRs", completed: "Listed shepherded PRs" } },
+    description: "List the pull requests and issues the Shepherd watches, with their status.",
+    presentation: { label: { pending: "Listing shepherded items", completed: "Listed shepherded items" } },
     parameters: z.object({}),
     async execute() {
       const prs = await shepherd.read();
-      return prs.length === 0 ? "The Shepherd watches no PRs." : prs.map(line).join("\n");
+      return prs.length === 0 ? "The Shepherd watches no PRs or issues." : prs.map(line).join("\n");
     },
   });
 
   bb.agents.registerTool({
     name: "shepherd_scan_github",
     description:
-      "List the user's open GitHub pull requests that the Shepherd does not watch yet. Use it when the user asks to add their existing PRs, then add the ones they want with shepherd_add_pr.",
-    presentation: { label: { pending: "Scanning GitHub for open PRs", completed: "Scanned GitHub for open PRs" } },
+      "List the user's open GitHub pull requests and issues that the Shepherd does not watch yet. Use it when the user asks to add their existing PRs or issues, then add the ones they want with shepherd_add_pr or shepherd_add_issue.",
+    presentation: { label: { pending: "Scanning GitHub for open PRs and issues", completed: "Scanned GitHub for open PRs and issues" } },
     parameters: z.object({}),
     async execute() {
       try {
-        const prs = await shepherd.untracked();
-        return prs.length === 0
-          ? "Every open PR you authored is already shepherded."
-          : prs.map((pr) => `${pr.url}  ${pr.title}`).join("\n");
+        const items = await shepherd.untracked();
+        return items.length === 0
+          ? "Every open PR and issue you authored is already listed."
+          : items.map((item) => `${item.kind.padEnd(5)}  ${item.url}  ${item.title}`).join("\n");
       } catch (cause) {
         return failure(cause);
       }
@@ -399,15 +435,15 @@ export default async function plugin(bb: BbPluginApi) {
   // --- CLI ---------------------------------------------------------------
   const usage = [
     "Usage:",
-    "  bb shepherd list [--json]          PRs the Shepherd watches",
-    "  bb shepherd add <pr-url>            Watch a PR",
-    "  bb shepherd remove <pr-url|id>      Stop watching a PR",
-    "  bb shepherd on <pr-url|id>          Turn shepherding on for a PR",
-    "  bb shepherd off <pr-url|id>         Keep listing the PR, but do not shepherd it",
-    "  bb shepherd scan [--json]           Your open PRs on GitHub not watched yet",
-    "  bb shepherd import-all              List every PR `scan` finds (shepherding off)",
-    "  bb shepherd project <pr> <project>  Shepherd the PR in this project (name or id; `auto` to match)",
-    "  bb shepherd check                   Poll GitHub now",
+    "  bb shepherd list [--json]            PRs and issues the Shepherd watches",
+    "  bb shepherd add <url>                Watch a PR or issue URL",
+    "  bb shepherd remove <url|id>          Stop watching a PR or issue",
+    "  bb shepherd on <url|id>              Turn shepherding/tracking on",
+    "  bb shepherd off <url|id>             Keep listing it, but stop watching",
+    "  bb shepherd scan [--json]            Your open PRs and issues not listed yet",
+    "  bb shepherd import-all               List every PR/issue `scan` finds (off)",
+    "  bb shepherd project <ref> <project>  Pick the project (name or id; `auto` to match)",
+    "  bb shepherd check                    Poll GitHub now",
   ].join("\n");
   const sub = (name: string, summary: string, args = "") => ({ name, summary, usage: `bb shepherd ${name}${args}` });
   bb.cli.register({
@@ -459,13 +495,16 @@ export default async function plugin(bb: BbPluginApi) {
             return ok({ id: pr.id }, `${verb} ${pr.id}`);
           }
           case "scan": {
-            const prs = await shepherd.untracked();
-            return ok(prs, prs.length === 0 ? "No untracked open PRs." : prs.map((pr) => `${pr.url}  ${pr.title}`).join("\n"));
+            const items = await shepherd.untracked();
+            return ok(
+              items,
+              items.length === 0 ? "No untracked open PRs or issues." : items.map((item) => `${item.kind.padEnd(5)}  ${item.url}  ${item.title}`).join("\n"),
+            );
           }
           case "import-all": {
-            const prs = await shepherd.untracked();
-            for (const pr of prs) await shepherd.add(pr, "import");
-            return ok({ added: prs.length }, `Now watching ${prs.length} more PR(s).`);
+            const items = await shepherd.untracked();
+            for (const item of items) await shepherd.add(item, "import");
+            return ok({ added: items.length }, `Now listing ${items.length} more item(s).`);
           }
           case "project": {
             const [target, ...name] = rest;

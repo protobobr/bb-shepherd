@@ -19,7 +19,7 @@
 // conversation in agy's own history.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { PrSnapshot, TrackedPr } from "./core.ts";
+import type { ItemKind, PrSnapshot, TrackedPr } from "./core.ts";
 import type { GitHubItem } from "./history.ts";
 
 const run = promisify(execFile);
@@ -45,7 +45,28 @@ const SCHEMA = JSON.stringify({
 });
 
 /** Differences between two snapshots, one line each. */
-export function snapshotChanges(before: PrSnapshot | null, after: PrSnapshot): string[] {
+export function snapshotChanges(before: PrSnapshot | null, after: PrSnapshot, kind: ItemKind = "pr"): string[] {
+  if (kind === "issue") {
+    if (before === null) return ["First look at this issue."];
+    const lines: string[] = [];
+    if (before.state !== after.state) {
+      const reason = after.stateReason ? ` (${after.stateReason.toLowerCase().replace(/_/g, " ")})` : "";
+      lines.push(`State: ${before.state} → ${after.state}${reason}.`);
+    }
+    if (before.title !== after.title) lines.push(`Title changed to "${after.title}".`);
+    const labelsBefore = [...(before.labels ?? [])].sort().join(", ");
+    const labelsNow = [...(after.labels ?? [])].sort().join(", ");
+    if (labelsBefore !== labelsNow) {
+      lines.push(`Labels: ${labelsBefore || "none"} → ${labelsNow || "none"}.`);
+    }
+    if ((before.commentCount ?? 0) !== (after.commentCount ?? 0)) {
+      lines.push(`Comments: ${before.commentCount ?? 0} → ${after.commentCount ?? 0}.`);
+    }
+    if (before.updatedAt !== after.updatedAt && lines.length === 0) {
+      lines.push("The issue was updated (a comment, edit, label or reference; see the timeline below).");
+    }
+    return lines;
+  }
   if (before === null) return ["First look at this PR."];
   const lines: string[] = [];
   if (before.state !== after.state) lines.push(`State: ${before.state} → ${after.state}.`);
@@ -68,11 +89,35 @@ export function snapshotChanges(before: PrSnapshot | null, after: PrSnapshot): s
   return lines;
 }
 
-/** The triage prompt: the PR now, what changed, and the last assessment. */
+/** The triage prompt: the PR or issue now, what changed, and the last assessment. */
 export function triagePrompt(pr: TrackedPr, snapshot: PrSnapshot, changes: string[], items: GitHubItem[]): string {
   const timeline = items.length === 0
     ? "(no new timeline items)"
     : items.map((item) => `- ${item.at} ${item.actor || "someone"} ${item.kind}: ${item.text}`).join("\n");
+  if (pr.kind === "issue") {
+    const labels = snapshot.labels?.length ? snapshot.labels.join(", ") : "none";
+    const reason = snapshot.stateReason ? ` (${snapshot.stateReason.toLowerCase().replace(/_/g, " ")})` : "";
+    return [
+      "You watch a GitHub issue that the user raised. Something on it changed. Decide whether it needs the user.",
+      "You have no tools. Do not run commands, open links or look anything up: answer only from the information below, in the required JSON.",
+      "",
+      `Issue: ${pr.owner}/${pr.repo}#${pr.number} "${snapshot.title}" (${snapshot.url})`,
+      `Now: state ${snapshot.state}${reason}; comments ${snapshot.commentCount ?? 0}; labels ${labels}.`,
+      `Previous assessment: ${pr.outcome ?? "none"}${pr.outcomeNote ? ` — ${pr.outcomeNote}` : ""}`,
+      "",
+      "What changed since then:",
+      ...changes.map((line) => `- ${line}`),
+      "",
+      "New timeline items (comments, labels, references, state changes) since then:",
+      timeline,
+      "",
+      "Answer with:",
+      '- decision "fine": routine noise or update with nothing for the user to read or do (a bot label/comment, or an update consistent with the previous assessment).',
+      '- decision "waiting": the next step belongs to someone else (a maintainer acknowledged it, triaged/labeled it, or linked a PR they are working on without asking the user anything). Say who in note.',
+      '- decision "escalate": anything that needs the user\'s attention, reply, decision, or testing — for example a maintainer or someone asked a question, requested details/repro, pushed back, proposed a design/workaround, closed it, or you are unsure.',
+      "When in doubt, escalate. note: one short status line for a dashboard. summary: concise plain-language summary of what happened and what the user should decide or reply; empty otherwise.",
+    ].join("\n");
+  }
   return [
     "You watch a GitHub pull request for its author. Something on it changed. Decide whether it matters.",
     "You have no tools. Do not run commands, open links or look anything up: answer only from the information below, in the required JSON.",

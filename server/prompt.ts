@@ -97,9 +97,22 @@ export function firstPrompt(
 }
 
 export function chatPrompt(pr: TrackedPr): string {
+  if (pr.kind === "issue") return issueChatPrompt(pr);
   return [
     `You are the Shepherd for pull request ${pr.owner}/${pr.repo}#${pr.number}: ${pr.url}`,
     "The user opened this conversation to talk about the PR. Look up its current state (`gh pr view`, `gh pr checks`), summarize it in a few lines, and wait for their instructions. Do not change anything until they ask.",
     `If they ask you to fix something, push only to the PR's branch, never force-push or merge, and call \`${REPORT_TOOL}\` when you are done.`,
   ].join("\n");
+}
+
+export function issueChatPrompt(pr: TrackedPr): string {
+  return [
+    `You are helping the user follow GitHub issue ${pr.owner}/${pr.repo}#${pr.number}: ${pr.url}`,
+    pr.originThreadId === null ? "" : `The issue was opened from @thread:${pr.originThreadId}; read it if you need the original context.`,
+    "Look up the issue and its comments (`gh issue view " + `${pr.number} -R ${pr.owner}/${pr.repo} --comments` + "`), summarize its current state and the latest replies in a few lines, and wait for instructions.",
+    "Never post a comment, edit, reopen, or close the issue on GitHub without explicit user approval in this thread. Draft any proposed reply here first.",
+    `Call \`${REPORT_TOOL}\` when you finish a turn if the status should change.`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }

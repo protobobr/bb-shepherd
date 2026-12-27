@@ -81,3 +81,56 @@ test("snapshotChanges names what moved, and falls back to 'updated' for comments
   assert.match(prompt, /reviewer comment: Please rename foo/);
   assert.match(prompt, /Previous assessment: waiting — maintainer review/);
 });
+
+test("parseTimeline parses CrossReferencedEvent and issue close events", () => {
+  const items = parseTimeline(
+    [
+      {
+        __typename: "CrossReferencedEvent",
+        createdAt: "2026-12-25T10:00:00Z",
+        actor: { login: "peteonrails" },
+        source: {
+          __typename: "PullRequest",
+          number: 1300,
+          title: "Lightweight native OSD",
+          url: "https://github.com/peteonrails/voxtype/pull/1300",
+          state: "OPEN",
+          repository: { nameWithOwner: "peteonrails/voxtype" },
+        },
+      },
+      { __typename: "ClosedEvent", createdAt: "2026-12-26T00:00:00Z", actor: { login: "peteonrails" } },
+    ],
+    "https://github.com/peteonrails/voxtype/issues/1271",
+  );
+  assert.deepEqual(
+    items.map((item) => [item.kind, item.text, item.url ?? null]),
+    [
+      ["reference", "referenced in PR peteonrails/voxtype#1300: Lightweight native OSD (open)", "https://github.com/peteonrails/voxtype/pull/1300"],
+      ["closed", "closed the issue", null],
+    ],
+  );
+});
+
+test("snapshotChanges and triagePrompt tailor output for issues", () => {
+  const before = {
+    title: "Native OSD CPU", url: "https://github.com/peteonrails/voxtype/issues/1271", state: "OPEN" as const,
+    isDraft: false, author: "me", headRef: "", headRepo: "", updatedAt: "1", baseRef: "", headSha: "",
+    checks: "NONE" as const, failingChecks: [], reviewDecision: null, changesRequestedReviewIds: [],
+    mergeable: "UNKNOWN" as const, unresolvedThreadIds: [], otherCommentIds: [],
+    labels: ["enhancement"], commentCount: 0, stateReason: null,
+  };
+  const after = { ...before, updatedAt: "2", labels: ["enhancement", "help wanted"], commentCount: 1, otherCommentIds: ["c1"] };
+  assert.deepEqual(snapshotChanges(before, after, "issue"), [
+    "Labels: enhancement → enhancement, help wanted.",
+    "Comments: 0 → 1.",
+  ]);
+  const prompt = triagePrompt(
+    { owner: "peteonrails", repo: "voxtype", number: 1271, kind: "issue", outcome: null, outcomeNote: null } as never,
+    after,
+    ["Comments: 0 → 1."],
+    [{ at: "2", kind: "comment", actor: "peteonrails", text: "Can you share a flamegraph?" }],
+  );
+  assert.match(prompt, /GitHub issue that the user raised/);
+  assert.match(prompt, /peteonrails comment: Can you share a flamegraph\?/);
+  assert.match(prompt, /labels enhancement, help wanted/);
+});

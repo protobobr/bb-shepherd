@@ -39,6 +39,13 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
@@ -74,7 +81,7 @@ const STATUS: Record<Status, { label: string; tone: Tone }> = {
   draft: { label: "Draft", tone: "muted" },
   approved: { label: "Approved", tone: "good" },
   paused: { label: "Off", tone: "muted" },
-  new: { label: "New", tone: "active" },
+  new: { label: "New", tone: "good" },
   unchecked: { label: "Checking…", tone: "muted" },
   merged: { label: "Merged", tone: "good" },
   closed: { label: "Closed", tone: "muted" },
@@ -82,7 +89,7 @@ const STATUS: Record<Status, { label: string; tone: Tone }> = {
 
 /** Sidebar sections, top to bottom. */
 const GROUPS: Array<{ title: string; statuses: Status[] }> = [
-  { title: "New", statuses: ["new"] },
+  { title: "Inbox", statuses: ["new"] },
   { title: "Needs you", statuses: ["needs-you", "blocked", "error"] },
   { title: "At work", statuses: ["working", "ci-failing", "conflict", "changes-requested", "comments"] },
   { title: "Waiting", statuses: ["waiting-others", "offline", "ci-running", "waiting-review", "draft", "approved", "unchecked"] },
@@ -99,6 +106,42 @@ const TONE_CLASS: Record<Tone, string> = {
   good: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
   muted: "bg-muted text-muted-foreground",
 };
+
+const ISSUE_STATUS_LABEL: Partial<Record<Status, string>> = {
+  "needs-you": "Reply needed",
+  working: "Chatting",
+  comments: "New comment",
+  "waiting-review": "Watching",
+  "waiting-others": "Waiting",
+};
+
+function statusMeta(status: Status, kind: "pr" | "issue" = "pr"): { label: string; tone: Tone } {
+  const base = STATUS[status];
+  if (kind === "issue") {
+    const label = ISSUE_STATUS_LABEL[status];
+    if (label !== undefined) return { ...base, label };
+  }
+  return base;
+}
+
+/** GitHub-style open/closed issue icon (inline SVG avoids BB icon fallbacks). */
+function IssueIcon({ state, className }: { state?: string; className?: string }) {
+  if (state === "CLOSED") return <Icon name="CircleX" className={cn("size-3 shrink-0", className)} />;
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" className={cn("size-3 shrink-0", className)} aria-hidden>
+      <circle cx="8" cy="8" r="6" />
+      <circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+function ItemIcon({ item, className }: { item: { kind: "pr" | "issue"; snapshot?: { state: string } | null }; className?: string }) {
+  return item.kind === "issue" ? (
+    <IssueIcon state={item.snapshot?.state} className={className} />
+  ) : (
+    <Icon name="GitPullRequest" className={cn("size-3 shrink-0", className)} />
+  );
+}
 
 
 function ago(iso: string | null): string {
@@ -130,8 +173,8 @@ function usePrs() {
 }
 
 
-function StatusChip({ status }: { status: Status }) {
-  const { label, tone } = STATUS[status];
+function StatusChip({ status, kind = "pr" }: { status: Status; kind?: "pr" | "issue" }) {
+  const { label, tone } = statusMeta(status, kind);
   return (
     <span className={cn("inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium", TONE_CLASS[tone])}>
       {status === "working" ? <Icon name="Loading" className="mr-1 size-3 animate-spin" /> : null}
@@ -162,6 +205,7 @@ const HISTORY_ICON: Record<string, string> = {
   closed: "CircleX",
   reopened: "RotateCcw",
   ready: "GitPullRequest",
+  reference: "Link",
 };
 
 function when(iso: string): string {
@@ -320,6 +364,10 @@ const DOT: Record<Tone, string> = {
 /** The status a row shows: GitHub's own when shepherding is off. */
 const shownStatus = (pr: PrView): Status => (pr.status === "new" ? "new" : pr.paused ? pr.githubStatus : pr.status);
 
+function nextInboxAfter(prs: PrView[], currentId: string): PrView | null {
+  return prs.find((candidate) => candidate.id !== currentId && candidate.status === "new") ?? null;
+}
+
 /** The most urgent PR, opened when the page has none selected. */
 function firstPr(prs: PrView[]): PrView | null {
   for (const group of [GROUPS[1]!, GROUPS[2]!, GROUPS[0]!, GROUPS[3]!]) {
@@ -370,24 +418,25 @@ const CONTEXT: Menu = {
   Radio: ContextMenuRadioItem,
 };
 
-/** A PR's options; the same items in the "⋯" menu and on right-click. */
+/** A PR or issue's options; the same items in the "⋯" menu and on right-click. */
 function PrMenuItems({ pr, projects, menu, report }: { pr: PrView; projects: Project[]; menu: Menu; report: (cause: unknown) => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const { Item, Separator, Sub, SubTrigger, SubContent, Radios, Radio } = menu;
   const open = pr.snapshot?.state === "OPEN";
+  const isIssue = pr.kind === "issue";
   const call = (work: Promise<unknown>) => void work.catch(report);
   const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : " (no match)";
   return (
     <>
       <Item onSelect={() => call(rpc.call("prs_pause", { id: pr.id, paused: !pr.paused }))}>
         <Icon name={pr.paused ? "Eye" : "EyeOff"} className="size-4" />
-        {pr.paused ? "Start shepherding" : "Stop shepherding"}
+        {pr.paused ? (isIssue ? "Start tracking" : "Start shepherding") : isIssue ? "Stop tracking" : "Stop shepherding"}
       </Item>
       {pr.status === "new" ? (
         <Item onSelect={() => call(rpc.call("prs_seen", { id: pr.id }))}>
-          <Icon name="Check" className="size-4" />
-          Not now
+          <Icon name="EyeOff" className="size-4" />
+          Move to Off
         </Item>
       ) : null}
       <Item
@@ -469,17 +518,18 @@ const LOUD: ReadonlySet<Status> = new Set<Status>([
   "offline",
 ]);
 
-/** The dog on a card: shepherding's on/off switch. */
+/** The dog on a card: shepherding/tracking's on/off switch. */
 function DogToggle({ pr, report }: { pr: PrView; report: (cause: unknown) => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const on = !pr.paused;
+  const verb = pr.kind === "issue" ? "Tracking" : "Shepherding";
   return (
     <button
       type="button"
       role="switch"
       aria-checked={on}
-      aria-label={on ? "Shepherding on: click to stop" : "Shepherding off: click to start"}
-      title={on ? "Shepherding on: click to stop" : "Shepherding off: click to start"}
+      aria-label={on ? `${verb} on: click to stop` : `${verb} off: click to start`}
+      title={on ? `${verb} on: click to stop` : `${verb} off: click to start`}
       onClick={(event) => {
         event.stopPropagation();
         rpc.call("prs_pause", { id: pr.id, paused: on }).catch(report);
@@ -525,25 +575,44 @@ function CardGlyphs({ pr, report }: { pr: PrView; report: (cause: unknown) => vo
   );
 }
 
-/** One PR as a three-line card, after the user's bb-sidebar thread cards. */
+/** One PR or issue as a three-line card, after the user's bb-sidebar thread cards. */
 function PrRow({
   pr,
   active,
+  nextInbox,
   projects,
   report,
 }: {
   pr: PrView;
   active: boolean;
+  nextInbox: PrView | null;
   projects: Project[];
   report: (cause: unknown) => void;
 }) {
   const navigate = useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
+  const advanceIfActive = () => {
+    if (active && nextInbox !== null) navigate.toPluginPanel(PANEL, { subPath: subPathOf(nextInbox), replace: true });
+  };
+  const isIssue = pr.kind === "issue";
   const shown = shownStatus(pr);
-  const { label, tone } = STATUS[shown];
+  const { label, tone } = statusMeta(shown, pr.kind);
   const detail = detailOf(pr);
   const quiet = (pr.paused && shown !== "new") || shown === "merged" || shown === "closed";
   const loud = !pr.paused && LOUD.has(shown);
+  const commentCount = pr.snapshot?.commentCount ?? 0;
+  const firstLabel = pr.snapshot?.labels?.[0] ?? null;
+  const isInbox = shown === "new";
+  const issueAlert = isIssue && !pr.paused && (shown === "needs-you" || shown === "blocked" || shown === "error");
+  const iconTone = isInbox
+    ? "text-emerald-600 dark:text-emerald-400"
+    : isIssue
+      ? issueAlert
+        ? "text-destructive"
+        : !pr.paused && shown === "comments"
+          ? "text-amber-600 dark:text-amber-400"
+          : "text-muted-foreground"
+      : undefined;
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
@@ -551,7 +620,22 @@ function PrRow({
           title={`${pr.owner}/${pr.repo}#${pr.number} · ${label}${detail ? `\n${detail}` : ""}`}
           className={cn(
             "group/card relative rounded-md px-2.5 py-1.5 transition-colors duration-150 ease-out motion-reduce:transition-none",
-            active ? "bg-sidebar-accent" : "hover:bg-sidebar-accent/60",
+            (isIssue || isInbox) && "ring-1 ring-inset",
+            isInbox
+              ? active
+                ? "bg-emerald-500/15 ring-emerald-500/50"
+                : "bg-emerald-500/10 ring-emerald-500/35 hover:bg-emerald-500/15"
+              : isIssue
+                ? issueAlert
+                  ? active
+                    ? "bg-destructive/10 ring-destructive/50"
+                    : "bg-destructive/5 ring-destructive/35 hover:bg-destructive/10"
+                  : active
+                    ? "bg-sidebar-accent ring-border"
+                    : "bg-card/40 ring-border hover:bg-sidebar-accent/60"
+                : active
+                  ? "bg-sidebar-accent"
+                  : "hover:bg-sidebar-accent/60",
           )}
         >
           <button
@@ -563,47 +647,58 @@ function PrRow({
           />
           <div className="pointer-events-none relative flex h-5 min-w-0 items-center gap-1.5">
             <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-              {shown === "new" ? (
-                <span aria-label="New" className="size-1.5 shrink-0 rounded-full bg-primary" />
+              {isInbox ? (
+                <span aria-label="New in Inbox" className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
               ) : (
-                <Icon name="GitPullRequest" className="size-3 shrink-0" />
+                <ItemIcon item={pr} className={iconTone} />
               )}
-              <span className="min-w-0 truncate">{pr.projectName ?? `${pr.owner}/${pr.repo}`}</span>
+              <span className={cn("min-w-0 truncate", (issueAlert || isInbox) && "text-foreground")}>
+                {pr.projectName ?? (isIssue ? pr.repo : `${pr.owner}/${pr.repo}`)}
+              </span>
+              {isIssue ? (
+                <span className="shrink-0 rounded border border-border px-1 py-px text-[9px] font-semibold uppercase leading-none tracking-wide text-muted-foreground">
+                  Issue
+                </span>
+              ) : null}
             </span>
-            <span className={cn("relative flex h-5 shrink-0 items-center justify-end", shown === "new" ? "min-w-20" : "min-w-14")}>
+            <span className={cn("relative flex h-5 shrink-0 items-center justify-end", isInbox ? "min-w-20" : "min-w-14")}>
               <span
                 className={cn(
                   "text-[11px] tabular-nums transition-opacity duration-150 group-hover/card:opacity-0 group-has-[[data-state=open]]/card:opacity-0",
-                  loud ? cn("font-medium", LABEL_TONE[tone]) : "text-muted-foreground",
+                  isInbox
+                    ? "font-medium text-emerald-600 dark:text-emerald-400"
+                    : loud
+                      ? cn("font-medium", LABEL_TONE[tone])
+                      : "text-muted-foreground",
                 )}
               >
-                {loud ? label : shortAge(pr.snapshot?.updatedAt ?? pr.checkedAt)}
+                {isInbox ? "New" : loud ? label : shortAge(pr.snapshot?.updatedAt ?? pr.checkedAt)}
               </span>
-              {shown === "new" ? (
+              {isInbox ? (
                 <span className="pointer-events-auto absolute inset-y-0 right-6 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/card:opacity-100">
                   <button
                     type="button"
-                    title="Not now: keep it listed, off"
-                    aria-label={`Not now: ${pr.repo}#${pr.number}`}
-                    className="flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                    title={isIssue ? "Include: turn on tracking" : "Include: turn on shepherding"}
+                    aria-label={`Include ${pr.repo}#${pr.number}`}
+                    className="flex size-6 items-center justify-center rounded text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400"
                     onClick={(event) => {
                       event.stopPropagation();
-                      rpc.call("prs_seen", { id: pr.id }).catch(report);
+                      rpc.call("prs_pause", { id: pr.id, paused: false }).then(advanceIfActive, report);
                     }}
                   >
                     <Icon name="Check" className="size-3.5" />
                   </button>
                   <button
                     type="button"
-                    title="Remove from Shepherd"
-                    aria-label={`Remove ${pr.repo}#${pr.number}`}
-                    className="flex size-6 items-center justify-center rounded text-muted-foreground hover:text-destructive"
+                    title="Move to Off"
+                    aria-label={`Move ${pr.repo}#${pr.number} to Off`}
+                    className="flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
                     onClick={(event) => {
                       event.stopPropagation();
-                      rpc.call("prs_remove", { id: pr.id }).catch(report);
+                      rpc.call("prs_seen", { id: pr.id }).then(advanceIfActive, report);
                     }}
                   >
-                    <Icon name="X" className="size-3.5" />
+                    <Icon name="EyeOff" className="size-3.5" />
                   </button>
                 </span>
               ) : null}
@@ -633,9 +728,30 @@ function PrRow({
             <span className="text-muted-foreground">#{pr.number}</span> {pr.title}
           </div>
           <div className="pointer-events-none relative mt-0.5 flex h-4 items-center gap-1.5 text-[11px] text-muted-foreground">
-            <Icon name="GitBranch" className="size-3 shrink-0 text-muted-foreground/60" />
-            <span className="min-w-0 flex-1 truncate font-mono">{pr.snapshot?.headRef ?? `${pr.owner}/${pr.repo}`}</span>
-            <CardGlyphs pr={pr} report={report} />
+            {isIssue ? (
+              <>
+                {firstLabel ? (
+                  <span className="max-w-[55%] truncate rounded bg-muted px-1.5 py-px text-[10px] leading-tight text-muted-foreground">
+                    {firstLabel}
+                  </span>
+                ) : null}
+                <span className="flex-1" />
+                <span
+                  title={commentCount === 1 ? "1 comment" : `${commentCount} comments`}
+                  className="inline-flex shrink-0 items-center gap-1 tabular-nums text-[10.5px] text-muted-foreground"
+                >
+                  <Icon name="MessageSquare" className="size-3 shrink-0 text-muted-foreground/70" />
+                  {commentCount}
+                </span>
+                {pr.snapshot === null || pr.snapshot.state === "OPEN" ? <DogToggle pr={pr} report={report} /> : null}
+              </>
+            ) : (
+              <>
+                <Icon name="GitBranch" className="size-3 shrink-0 text-muted-foreground/60" />
+                <span className="min-w-0 flex-1 truncate font-mono">{pr.snapshot?.headRef ?? `${pr.owner}/${pr.repo}`}</span>
+                <CardGlyphs pr={pr} report={report} />
+              </>
+            )}
           </div>
         </li>
       </ContextMenuTrigger>
@@ -646,9 +762,10 @@ function PrRow({
   );
 }
 
-type Untracked = Array<{ owner: string; repo: string; number: number; title: string; url: string }>;
+type Untracked = Array<{ owner: string; repo: string; number: number; kind: "pr" | "issue"; title: string; url: string }>;
+type KindFilter = "all" | "pr" | "issue";
 
-/** The Shepherd sidebar: add, scan and refresh on top; every PR below, grouped. */
+/** The Shepherd sidebar: add, scan and refresh on top; every PR and issue below, grouped. */
 function PrSidebar({ subPath }: PluginNavPanelProps) {
   const { rpc, prs, error, report, refetch } = usePrs();
   const projects = useProjects(report);
@@ -657,7 +774,10 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
   const [ref, setRef] = useState("");
   const [found, setFound] = useState<Untracked | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [filter, setFilter] = useState<KindFilter>("all");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(Object.fromEntries([...FOLDED].map((title) => [title, true])));
+  const hasIssues = prs?.some((item) => item.kind === "issue") ?? false;
+  const visible = prs === null ? null : filter === "all" ? prs : prs.filter((item) => item.kind === filter);
 
   const run = async (name: string, work: () => Promise<void>) => {
     setBusy(name);
@@ -685,12 +805,12 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
   );
 
   return (
-    <nav className="flex h-full min-h-0 flex-col" aria-label="Shepherded PRs">
+    <nav className="flex h-full min-h-0 flex-col" aria-label="Shepherded PRs and issues">
       <div className="flex h-10 shrink-0 items-center gap-1 px-2.5">
         <Icon name="shepherd/dog" className="size-4 text-muted-foreground" />
-        <span className="flex-1 text-xs font-medium text-muted-foreground">Pull requests</span>
-        {tool("Add a PR", "Plus", () => setAdding(!adding))}
-        {tool("Find my open PRs on GitHub", "Search", () => void run("scan", async () => setFound((await rpc.call("prs_scan")).prs)))}
+        <span className="flex-1 text-xs font-medium text-muted-foreground">Shepherd</span>
+        {tool("Add a PR or issue", "Plus", () => setAdding(!adding))}
+        {tool("Find my open PRs and issues on GitHub", "Search", () => void run("scan", async () => setFound((await rpc.call("prs_scan")).prs)))}
         {tool(
           "Check GitHub now",
           "ArrowReloadHorizontal",
@@ -702,6 +822,28 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
           busy === "check",
         )}
       </div>
+      {hasIssues || filter !== "all" ? (
+        <div className="flex shrink-0 gap-1 px-2 pb-1.5" role="group" aria-label="Filter items">
+          {([
+            ["all", "All"],
+            ["pr", "PRs"],
+            ["issue", "Issues"],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={filter === key}
+              onClick={() => setFilter(key)}
+              className={cn(
+                "rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+                filter === key ? "bg-sidebar-accent text-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : null}
       {adding ? (
         <form onSubmit={add} className="flex shrink-0 gap-1 px-2 pb-2">
           <Input
@@ -709,8 +851,8 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
             value={ref}
             onChange={(event) => setRef(event.target.value)}
             onKeyDown={(event) => event.key === "Escape" && setAdding(false)}
-            placeholder="PR URL or owner/repo#123"
-            aria-label="PR to add"
+            placeholder="PR/issue URL or owner/repo#123"
+            aria-label="PR or issue to add"
             className="h-8 text-xs"
           />
         </form>
@@ -724,7 +866,7 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
         {found === null ? null : (
           <section className="mb-3 rounded-md border border-border p-1">
             <div className="flex items-center gap-1 px-1.5 py-1 text-xs text-muted-foreground">
-              <span className="flex-1">Your open PRs not listed · {found.length}</span>
+              <span className="flex-1">Open PRs & issues not listed · {found.length}</span>
               {found.length > 1 ? (
                 <button
                   type="button"
@@ -743,8 +885,9 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
             </div>
             <ul>
               {found.map((pr) => (
-                <li key={pr.url} className="flex h-8 items-center gap-2 rounded-md px-1.5 text-xs hover:bg-sidebar-accent/60">
-                  <span className="max-w-[40%] shrink truncate text-muted-foreground/70">
+                <li key={pr.url} className="flex h-8 items-center gap-1.5 rounded-md px-1.5 text-xs hover:bg-sidebar-accent/60">
+                  <ItemIcon item={pr} className="text-muted-foreground" />
+                  <span className="max-w-[38%] shrink truncate text-muted-foreground/70">
                     {pr.repo}#{pr.number}
                   </span>
                   <span className="min-w-0 flex-1 truncate">{pr.title}</span>
@@ -764,15 +907,17 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
             </ul>
           </section>
         )}
-        {prs === null ? (
+        {visible === null ? (
           <p className="px-2.5 text-xs text-muted-foreground">Loading…</p>
-        ) : prs.length === 0 ? (
+        ) : visible.length === 0 ? (
           <p className="px-2.5 text-xs text-muted-foreground">
-            No PRs yet. Agents add the PRs they open; use + or the search button to add yours.
+            {prs !== null && prs.length > 0
+              ? `No ${filter === "issue" ? "issues" : "PRs"} listed.`
+              : "No PRs or issues yet. Agents add the ones they open; use + or the search button to add yours."}
           </p>
         ) : (
           GROUPS.map((group) => {
-            const rows = prs.filter((pr) => group.statuses.includes(pr.status));
+            const rows = visible.filter((pr) => group.statuses.includes(pr.status));
             if (rows.length === 0) return null;
             const folded = collapsed[group.title] === true;
             return (
@@ -783,15 +928,33 @@ function PrSidebar({ subPath }: PluginNavPanelProps) {
                   onClick={() => setCollapsed({ ...collapsed, [group.title]: !folded })}
                   className="flex h-8 w-full items-center gap-2 px-2.5 text-left text-xs text-muted-foreground hover:text-foreground"
                 >
-                  <span>{group.title}</span>
-                  <span className="tabular-nums text-muted-foreground/60">{rows.length}</span>
-                  <span aria-hidden className="h-px flex-1 bg-border" />
+                  <span className={group.title === "Inbox" ? "font-medium text-emerald-600 dark:text-emerald-400" : undefined}>
+                    {group.title}
+                  </span>
+                  <span
+                    className={cn(
+                      "tabular-nums",
+                      group.title === "Inbox"
+                        ? "rounded-full bg-emerald-500/15 px-1.5 py-px text-[10px] font-semibold text-emerald-600 dark:text-emerald-400"
+                        : "text-muted-foreground/60",
+                    )}
+                  >
+                    {rows.length}
+                  </span>
+                  <span aria-hidden className={cn("h-px flex-1", group.title === "Inbox" ? "bg-emerald-500/30" : "bg-border")} />
                   <Icon name={folded ? "ChevronDown" : "ChevronUp"} className="size-3.5" />
                 </button>
                 {folded ? null : (
                   <ul>
                     {rows.map((pr) => (
-                      <PrRow key={pr.id} pr={pr} active={pr.id === selected} projects={projects} report={report} />
+                      <PrRow
+                        key={pr.id}
+                        pr={pr}
+                        active={pr.id === selected}
+                        nextInbox={pr.status === "new" ? nextInboxAfter(visible, pr.id) : null}
+                        projects={projects}
+                        report={report}
+                      />
                     ))}
                   </ul>
                 )}
@@ -842,24 +1005,29 @@ function Switch({ on, onToggle, disabled = false }: { on: boolean; onToggle: () 
   );
 }
 
-/** Everything about the selected PR, beside its conversation. */
-function PrDetails({ pr, projects, report }: { pr: PrView; projects: Project[]; report: (cause: unknown) => void }) {
+/** Everything about the selected PR or issue, shared between the right sidebar and the mobile drawer. */
+function PrDetailsBody({ pr, projects, report }: { pr: PrView; projects: Project[]; report: (cause: unknown) => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const s = pr.snapshot;
+  const isIssue = pr.kind === "issue";
   const open = s?.state === "OPEN";
   const shown = shownStatus(pr);
   const detail = detailOf(pr);
   const call = (work: Promise<unknown>) => void work.catch(report);
-  const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : " (no match)";
+  const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : isIssue ? " (optional)" : " (no match)";
   return (
-    <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-l border-border bg-sidebar/40" aria-label="PR details">
-      <Section title="Shepherding">
+    <>
+      <Section title={isIssue ? "Tracking" : "Shepherding"}>
         <div className="flex items-center gap-2.5 px-1">
           <Switch on={!pr.paused} disabled={!open} onToggle={() => call(rpc.call("prs_pause", { id: pr.id, paused: !pr.paused }))} />
           <div className="min-w-0 flex-1">
             <div className="text-xs font-semibold">{pr.paused ? "Off" : "On"}</div>
             <div className="text-[11px] text-muted-foreground">
-              {pr.paused ? "Listed only. Nothing is watched." : "Watches every change and fixes easy problems."}
+              {pr.paused
+                ? "Listed only. Nothing is watched."
+                : isIssue
+                  ? "Triages replies, labels, and state changes. Never posts unasked."
+                  : "Watches every change and fixes easy problems."}
             </div>
           </div>
         </div>
@@ -878,71 +1046,125 @@ function PrDetails({ pr, projects, report }: { pr: PrView; projects: Project[]; 
       </Section>
       <Section title="Status">
         <div className="space-y-1.5 px-1 text-xs">
-          <StatusChip status={shown} />
+          <StatusChip status={shown} kind={pr.kind} />
           {detail ? <p className="leading-relaxed">{detail}</p> : null}
           <p className="text-[11px] text-muted-foreground">
             {pr.outcomeAt ? `Assessed ${ago(pr.outcomeAt)} · ` : ""}checked {ago(pr.checkedAt)}
           </p>
         </div>
       </Section>
-      <Section title="Pull request">
-        <dl className="grid grid-cols-[76px_minmax(0,1fr)] gap-x-2 gap-y-1.5 px-1 text-xs">
-          <dt className="text-muted-foreground">Project</dt>
-          <dd className="min-w-0">
-            <select
-              aria-label="Project this PR is shepherded in"
-              value={pr.projectId ?? ""}
-              onChange={(event) => call(rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))}
-              className="w-full truncate rounded border border-border bg-transparent px-1 py-0.5 text-xs"
-            >
-              <option value="">{`Auto${matched}`}</option>
-              {projects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.name}
-                </option>
-              ))}
-            </select>
-          </dd>
-          <dt className="text-muted-foreground">Branch</dt>
-          <dd className="truncate font-mono">{s?.headRef ?? "—"}</dd>
-          <dt className="text-muted-foreground">Review</dt>
-          <dd>{s?.reviewDecision === "APPROVED" ? "Approved" : s?.reviewDecision === "CHANGES_REQUESTED" ? "Changes requested" : s?.reviewDecision === "REVIEW_REQUIRED" ? "Required" : "—"}</dd>
-          <dt className="text-muted-foreground">Mergeable</dt>
-          <dd>{s?.mergeable === "MERGEABLE" ? "Yes" : s?.mergeable === "CONFLICTING" ? "Conflicts" : "Checking"}</dd>
-          <dt className="text-muted-foreground">Threads</dt>
-          <dd>{s ? `${s.unresolvedThreadIds.length} unresolved` : "—"}</dd>
-        </dl>
-      </Section>
-      <Section title={`Checks${s ? ` · ${s.checks === "SUCCESS" ? "passing" : s.checks === "FAILURE" ? "failing" : s.checks === "PENDING" ? "running" : "none"}` : ""}`}>
-        <div className="space-y-1 px-1 text-xs">
-          {s === null || s.failingChecks.length === 0 ? (
-            <p className="text-muted-foreground">{s?.checks === "PENDING" ? "Checks are running." : s?.checks === "SUCCESS" ? "All checks passed." : "No failing checks."}</p>
-          ) : (
-            s.failingChecks.map((name) => (
-              <div key={name} className="flex items-center gap-1.5">
-                <span className="size-1.5 shrink-0 rounded-full bg-destructive" />
-                <span className="truncate">{name}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </Section>
+      {isIssue ? (
+        <Section title="Issue">
+          <dl className="grid grid-cols-[76px_minmax(0,1fr)] gap-x-2 gap-y-1.5 px-1 text-xs">
+            <dt className="text-muted-foreground">Project</dt>
+            <dd className="min-w-0">
+              <select
+                aria-label="Project used when opening a chat for this issue"
+                value={pr.projectId ?? ""}
+                onChange={(event) => call(rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))}
+                className="w-full truncate rounded border border-border bg-transparent px-1 py-0.5 text-xs"
+              >
+                <option value="">{`Auto${matched}`}</option>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+            </dd>
+            <dt className="text-muted-foreground">Comments</dt>
+            <dd>{s?.commentCount ?? 0}</dd>
+            {s?.state === "CLOSED" && s.stateReason ? (
+              <>
+                <dt className="text-muted-foreground">Reason</dt>
+                <dd className="capitalize">{s.stateReason.toLowerCase().replace(/_/g, " ")}</dd>
+              </>
+            ) : null}
+            <dt className="text-muted-foreground">Labels</dt>
+            <dd className="flex flex-wrap gap-1">
+              {s?.labels?.length ? (
+                s.labels.map((label) => (
+                  <span key={label} className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                    {label}
+                  </span>
+                ))
+              ) : (
+                <span className="text-muted-foreground">—</span>
+              )}
+            </dd>
+          </dl>
+        </Section>
+      ) : (
+        <>
+          <Section title="Pull request">
+            <dl className="grid grid-cols-[76px_minmax(0,1fr)] gap-x-2 gap-y-1.5 px-1 text-xs">
+              <dt className="text-muted-foreground">Project</dt>
+              <dd className="min-w-0">
+                <select
+                  aria-label="Project this PR is shepherded in"
+                  value={pr.projectId ?? ""}
+                  onChange={(event) => call(rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))}
+                  className="w-full truncate rounded border border-border bg-transparent px-1 py-0.5 text-xs"
+                >
+                  <option value="">{`Auto${matched}`}</option>
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                    </option>
+                  ))}
+                </select>
+              </dd>
+              <dt className="text-muted-foreground">Branch</dt>
+              <dd className="truncate font-mono">{s?.headRef ?? "—"}</dd>
+              <dt className="text-muted-foreground">Review</dt>
+              <dd>{s?.reviewDecision === "APPROVED" ? "Approved" : s?.reviewDecision === "CHANGES_REQUESTED" ? "Changes requested" : s?.reviewDecision === "REVIEW_REQUIRED" ? "Required" : "—"}</dd>
+              <dt className="text-muted-foreground">Mergeable</dt>
+              <dd>{s?.mergeable === "MERGEABLE" ? "Yes" : s?.mergeable === "CONFLICTING" ? "Conflicts" : "Checking"}</dd>
+              <dt className="text-muted-foreground">Threads</dt>
+              <dd>{s ? `${s.unresolvedThreadIds.length} unresolved` : "—"}</dd>
+            </dl>
+          </Section>
+          <Section title={`Checks${s ? ` · ${s.checks === "SUCCESS" ? "passing" : s.checks === "FAILURE" ? "failing" : s.checks === "PENDING" ? "running" : "none"}` : ""}`}>
+            <div className="space-y-1 px-1 text-xs">
+              {s === null || s.failingChecks.length === 0 ? (
+                <p className="text-muted-foreground">{s?.checks === "PENDING" ? "Checks are running." : s?.checks === "SUCCESS" ? "All checks passed." : "No failing checks."}</p>
+              ) : (
+                s.failingChecks.map((name) => (
+                  <div key={name} className="flex items-center gap-1.5">
+                    <span className="size-1.5 shrink-0 rounded-full bg-destructive" />
+                    <span className="truncate">{name}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </Section>
+        </>
+      )}
       <Section title="History">
         <PrHistory id={pr.id} />
       </Section>
+    </>
+  );
+}
+
+/** Right sidebar showing PR/issue details on wide viewports. */
+function PrDetails({ pr, projects, report }: { pr: PrView; projects: Project[]; report: (cause: unknown) => void }) {
+  const isIssue = pr.kind === "issue";
+  return (
+    <aside className="hidden w-72 shrink-0 flex-col overflow-y-auto border-l border-border bg-sidebar/40 lg:flex" aria-label={isIssue ? "Issue details" : "PR details"}>
+      <PrDetailsBody pr={pr} projects={projects} report={report} />
     </aside>
   );
 }
 
-/** The selected PR: its conversation (or a prompt to turn shepherding on), with its details on the right. */
+/** The selected PR or issue: its conversation (or a prompt to turn tracking on), with details beside it or in a drawer. */
 function PrScreen({ id }: { id: string }) {
   const { rpc, prs, error, report } = usePrs();
+  const navigate = useBbNavigate();
   const projects = useProjects(report);
   const [busy, setBusy] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const pr = prs?.find((candidate) => candidate.id === id) ?? null;
-  useEffect(() => {
-    if (pr !== null && pr.seenAt === null) rpc.call("prs_seen", { id: pr.id }).catch(() => undefined);
-  }, [rpc, pr?.id, pr?.seenAt]);
   if (prs === null) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
   if (pr === null) return <div className="p-6 text-sm text-muted-foreground">Shepherd does not list {id}.</div>;
   const run = async (work: () => Promise<unknown>) => {
@@ -955,69 +1177,179 @@ function PrScreen({ id }: { id: string }) {
       setBusy(false);
     }
   };
+  const nextInbox = nextInboxAfter(prs, pr.id);
+  const advanceAfterInbox = () => {
+    if (pr.status === "new" && nextInbox !== null) {
+      navigate.toPluginPanel(PANEL, { subPath: subPathOf(nextInbox), replace: true });
+    }
+  };
+  const isIssue = pr.kind === "issue";
   const open = pr.snapshot?.state === "OPEN";
-  const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : " (no match)";
+  const matched = pr.projectId === null && pr.projectName !== null ? ` (${pr.projectName})` : isIssue ? " (optional)" : " (no match)";
+  const hasProject = pr.projectId !== null || pr.projectName !== null;
   return (
-    <div className="flex h-full min-h-0 flex-1">
+    <div className="flex h-full min-h-0 flex-1 overflow-hidden">
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex shrink-0 items-center gap-3 border-b border-border px-4 py-2.5">
+        <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-sm font-semibold">{pr.title}</h1>
-            <UrlLink href={pr.url} className="font-mono text-xs text-muted-foreground hover:underline">
-              {pr.owner}/{pr.repo}#{pr.number} ↗
+            <UrlLink href={pr.url} className="inline-flex max-w-full items-center gap-1 font-mono text-xs text-muted-foreground hover:underline">
+              <ItemIcon item={pr} />
+              <span className="truncate">{pr.owner}/{pr.repo}#{pr.number}</span>
+              <span className="shrink-0">↗</span>
             </UrlLink>
           </div>
-          {!open ? (
-            <StatusChip status={pr.status} />
-          ) : pr.paused ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-xs font-semibold text-muted-foreground">
-              <Icon name="shepherd/dog" className="size-3.5 opacity-60" /> Off
-            </span>
-          ) : (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-              <Icon name="shepherd/dog" className="size-3.5" /> Shepherding
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            {!open ? (
+              <StatusChip status={pr.status} kind={pr.kind} />
+            ) : pr.status === "new" ? (
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 sm:px-2.5 sm:py-1 sm:text-xs">
+                <span aria-hidden className="size-1.5 rounded-full bg-emerald-500" />
+                Inbox
+              </span>
+            ) : pr.paused ? (
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-muted px-2 py-0.5 text-[11px] font-semibold text-muted-foreground sm:px-2.5 sm:py-1 sm:text-xs">
+                <Icon name="shepherd/dog" className="size-3.5 opacity-60" /> Off
+              </span>
+            ) : isIssue ? (
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-muted-foreground sm:px-2.5 sm:py-1 sm:text-xs">
+                <Icon name="shepherd/dog" className="size-3.5 opacity-80" />
+                <span className="hidden sm:inline">Tracking</span>
+                <span className="sm:hidden">On</span>
+              </span>
+            ) : (
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 sm:px-2.5 sm:py-1 sm:text-xs">
+                <Icon name="shepherd/dog" className="size-3.5" />
+                <span className="hidden sm:inline">Shepherding</span>
+                <span className="sm:hidden">On</span>
+              </span>
+            )}
+            {/* DECISION: below `lg`, move details into a responsive Dialog (bottom drawer on phones, modal on tablets) so chat keeps full width. */}
+            <Dialog open={detailsOpen} onOpenChange={setDetailsOpen}>
+              <DialogTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 shrink-0 text-muted-foreground lg:hidden"
+                  aria-label={isIssue ? "Issue details" : "PR details"}
+                >
+                  <Icon name="PanelRight" className="size-4" />
+                </Button>
+              </DialogTrigger>
+              <DialogContent
+                compactContentClassName="max-h-[85dvh]"
+                className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-sm"
+              >
+                <DialogHeader className="shrink-0 border-b border-border px-4 py-3 pr-10">
+                  <DialogTitle>{isIssue ? "Issue details" : "PR details"}</DialogTitle>
+                </DialogHeader>
+                <div className="min-h-0 flex-1 overflow-y-auto">
+                  <PrDetailsBody pr={pr} projects={projects} report={report} />
+                </div>
+              </DialogContent>
+            </Dialog>
+          </div>
         </header>
         {error === null ? null : <p role="alert" className="px-4 pt-2 text-xs text-destructive">{error}</p>}
         {pr.paused && open ? (
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6">
             <div className="max-w-md text-center">
               <Icon name="shepherd/dog" className="mx-auto size-9 text-primary" />
-              <h2 className="mt-2 text-base font-semibold">Shepherd this PR?</h2>
+              <h2 className="mt-2 text-base font-semibold">
+                {pr.status === "new" ? (isIssue ? "Include this issue?" : "Include this PR?") : isIssue ? "Track this issue?" : "Shepherd this PR?"}
+              </h2>
               <p className="mt-1 text-sm text-muted-foreground">
-                {pr.addedBy === "tool" || pr.addedBy === "harvest" ? "An agent opened it and listed it here. " : ""}Shepherding is off. Turn it on and the
-                shepherd will:
+                {pr.addedBy === "tool" || pr.addedBy === "harvest"
+                  ? "An agent opened it and added it to your Inbox. "
+                  : pr.addedBy === "discover"
+                    ? "Discovered on GitHub and added to your Inbox. "
+                    : ""}
+                {pr.status === "new"
+                  ? isIssue
+                    ? "Decide whether to track it. If you include it, Shepherd will:"
+                    : "Decide whether to shepherd it. If you include it, the shepherd will:"
+                  : isIssue
+                    ? "Tracking is off. Turn it on and Shepherd will:"
+                    : "Shepherding is off. Turn it on and the shepherd will:"}
               </p>
               <ul className="mx-auto mt-2 max-w-sm list-disc space-y-0.5 pl-5 text-left text-sm text-muted-foreground">
-                <li>look at every change: comments, reviews, CI, edits</li>
-                <li>fix easy problems itself and push them to the PR</li>
-                <li>ask you here when something needs you</li>
+                {isIssue ? (
+                  <>
+                    <li>watch every change: comments, labels, edits, state changes</li>
+                    <li>flag replies and questions as Needs you</li>
+                    <li>never post to GitHub or spawn a thread without asking</li>
+                  </>
+                ) : (
+                  <>
+                    <li>look at every change: comments, reviews, CI, edits</li>
+                    <li>fix easy problems itself and push them to the PR</li>
+                    <li>ask you here when something needs you</li>
+                  </>
+                )}
               </ul>
-              <div className="mt-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-                Runs in
-                <select
-                  aria-label="Project this PR is shepherded in"
-                  value={pr.projectId ?? ""}
-                  onChange={(event) =>
-                    void run(() => rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))
+              {isIssue ? null : (
+                <div className="mt-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                  Runs in
+                  <select
+                    aria-label="Project this PR is shepherded in"
+                    value={pr.projectId ?? ""}
+                    onChange={(event) =>
+                      void run(() => rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))
+                    }
+                    className="rounded border border-border bg-transparent px-2 py-1 text-xs text-foreground"
+                  >
+                    <option value="">{`Auto${matched}`}</option>
+                    {projects.map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                <Button
+                  disabled={busy}
+                  className={pr.status === "new" ? "bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-500 dark:text-emerald-950 dark:hover:bg-emerald-400" : undefined}
+                  onClick={() =>
+                    void run(async () => {
+                      await rpc.call("prs_pause", { id: pr.id, paused: false });
+                      advanceAfterInbox();
+                    })
                   }
-                  className="rounded border border-border bg-transparent px-2 py-1 text-xs text-foreground"
                 >
-                  <option value="">{`Auto${matched}`}</option>
-                  {projects.map((project) => (
-                    <option key={project.id} value={project.id}>
-                      {project.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="mt-4 flex justify-center gap-2">
-                <Button disabled={busy} onClick={() => void run(() => rpc.call("prs_pause", { id: pr.id, paused: false }))}>
                   <Icon name="shepherd/dog" className="size-4" />
-                  Turn on shepherding
+                  {pr.status === "new" ? (isIssue ? "Include (track)" : "Include (shepherd)") : isIssue ? "Turn on tracking" : "Turn on shepherding"}
                 </Button>
-                <Button variant="outline" disabled={busy} onClick={() => void run(() => rpc.call("prs_remove", { id: pr.id }))}>
+                {pr.status === "new" ? (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        await rpc.call("prs_seen", { id: pr.id });
+                        advanceAfterInbox();
+                      })
+                    }
+                  >
+                    <Icon name="EyeOff" className="size-4" />
+                    Move to Off
+                  </Button>
+                ) : null}
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      await rpc.call("prs_remove", { id: pr.id });
+                      if (pr.status === "new" && nextInbox !== null) {
+                        navigate.toPluginPanel(PANEL, { subPath: subPathOf(nextInbox), replace: true });
+                      } else {
+                        navigate.toPluginPanel(PANEL, { replace: true });
+                      }
+                    })
+                  }
+                >
                   Remove from list
                 </Button>
               </div>
@@ -1027,12 +1359,57 @@ function PrScreen({ id }: { id: string }) {
           <ThreadChat key={pr.shepherdThreadId} threadId={pr.shepherdThreadId} variant="full" layout="contained" className="min-h-0 flex-1" />
         ) : (
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted-foreground">
-            <p>{open ? "The shepherd hasn't needed to start a conversation for this PR yet." : "This PR is done."}</p>
+            {isIssue && pr.outcomeNote ? (
+              <div
+                className={cn(
+                  "max-w-lg rounded-md border px-4 py-3 text-left text-sm",
+                  pr.status === "needs-you" ? "border-destructive/40 bg-destructive/5 text-foreground" : "border-border bg-muted/40 text-foreground",
+                )}
+              >
+                <div className="mb-1 flex items-center gap-2">
+                  <StatusChip status={shownStatus(pr)} kind="issue" />
+                  {pr.outcomeAt ? <span className="text-[11px] text-muted-foreground">{ago(pr.outcomeAt)}</span> : null}
+                </div>
+                <p className="leading-relaxed">{pr.outcomeNote}</p>
+              </div>
+            ) : (
+              <p>
+                {open
+                  ? isIssue
+                    ? "No conversation started for this issue yet."
+                    : "The shepherd hasn't needed to start a conversation for this PR yet."
+                  : isIssue
+                    ? "This issue is closed."
+                    : "This PR is done."}
+              </p>
+            )}
             {open ? (
-              <Button variant="outline" disabled={busy} onClick={() => void run(() => rpc.call("prs_open_chat", { id: pr.id }))}>
-                <Icon name="MessageSquare" className="size-4" />
-                Talk to the shepherd
-              </Button>
+              <div className="flex flex-col items-center gap-2">
+                {isIssue && !hasProject ? (
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    Pick a project to start a chat:
+                    <select
+                      aria-label="Project used when opening a chat for this issue"
+                      value={pr.projectId ?? ""}
+                      onChange={(event) =>
+                        void run(() => rpc.call("prs_set_project", { id: pr.id, projectId: event.target.value === "" ? null : event.target.value }))
+                      }
+                      className="rounded border border-border bg-transparent px-2 py-1 text-xs text-foreground"
+                    >
+                      <option value="">Select project…</option>
+                      {projects.map((project) => (
+                        <option key={project.id} value={project.id}>
+                          {project.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
+                <Button variant="outline" disabled={busy || (isIssue && !hasProject)} onClick={() => void run(() => rpc.call("prs_open_chat", { id: pr.id }))}>
+                  <Icon name="MessageSquare" className="size-4" />
+                  {isIssue ? "Talk about this issue" : "Talk to the shepherd"}
+                </Button>
+              </div>
             ) : null}
           </div>
         )}
@@ -1064,8 +1441,10 @@ function ShepherdPage({ subPath }: PluginNavPanelProps) {
 
 function useNeedsYouBadge() {
   const { prs } = usePrs();
-  const count = prs?.filter((pr) => pr.status === "needs-you" || pr.status === "blocked" || pr.status === "error").length ?? 0;
-  return count === 0 ? null : { count, tone: "critical" as const, label: `${count} PR(s) need you` };
+  const urgent = prs?.filter((pr) => pr.status === "needs-you" || pr.status === "blocked" || pr.status === "error").length ?? 0;
+  if (urgent > 0) return { count: urgent, tone: "critical" as const, label: `${urgent} item(s) need you` };
+  const inbox = prs?.filter((pr) => pr.status === "new").length ?? 0;
+  return inbox === 0 ? null : { count: inbox, tone: "neutral" as const, label: `${inbox} item(s) in Inbox` };
 }
 
 export default definePluginApp((app) => {

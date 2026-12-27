@@ -46,7 +46,7 @@ export interface ShepherdEvent {
   shas?: string[];
 }
 
-export type GitHubItemKind = "commit" | "comment" | "review" | "label" | "force-push" | "merged" | "closed" | "reopened" | "ready";
+export type GitHubItemKind = "commit" | "comment" | "review" | "label" | "force-push" | "merged" | "closed" | "reopened" | "ready" | "reference";
 
 export interface GitHubItem {
   at: string;
@@ -140,14 +140,28 @@ export function parseTimeline(nodes: any[], prUrl: string): GitHubItem[] {
         items.push({ at: node.createdAt, kind: "merged", actor: node.actor?.login ?? "", text: "merged the PR" });
         break;
       case "ClosedEvent":
-        items.push({ at: node.createdAt, kind: "closed", actor: node.actor?.login ?? "", text: "closed the PR" });
+        items.push({ at: node.createdAt, kind: "closed", actor: node.actor?.login ?? "", text: prUrl.includes("/issues/") ? "closed the issue" : "closed the PR" });
         break;
       case "ReopenedEvent":
-        items.push({ at: node.createdAt, kind: "reopened", actor: node.actor?.login ?? "", text: "reopened the PR" });
+        items.push({ at: node.createdAt, kind: "reopened", actor: node.actor?.login ?? "", text: prUrl.includes("/issues/") ? "reopened the issue" : "reopened the PR" });
         break;
       case "ReadyForReviewEvent":
         items.push({ at: node.createdAt, kind: "ready", actor: node.actor?.login ?? "", text: "marked the PR ready for review" });
         break;
+      case "CrossReferencedEvent": {
+        const src = node.source;
+        if (!src?.number) break;
+        const label = src.__typename === "PullRequest" ? "PR" : "issue";
+        const repo = src.repository?.nameWithOwner ? `${src.repository.nameWithOwner}` : "";
+        items.push({
+          at: node.createdAt,
+          kind: "reference",
+          actor: node.actor?.login ?? "",
+          text: trim(`referenced in ${label} ${repo}#${src.number}${src.title ? `: ${src.title}` : ""}${src.state ? ` (${String(src.state).toLowerCase()})` : ""}`),
+          ...(src.url ? { url: String(src.url) } : {}),
+        });
+        break;
+      }
     }
   }
   return items.slice(-LIMIT);

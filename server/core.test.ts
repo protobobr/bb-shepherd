@@ -7,8 +7,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  findIssueLinks,
   findPrLinks,
+  itemUrl,
   needsAssessment,
+  normalize,
+  parseItemRef,
   parsePrRef,
   parseRepoMap,
   prId,
@@ -49,6 +53,7 @@ function tracked(over: Partial<TrackedPr> = {}): TrackedPr {
     owner: "o",
     repo: "r",
     number: 1,
+    kind: "pr",
     id: "o/r#1",
     url: "https://github.com/o/r/pull/1",
     title: "Fix it",
@@ -191,4 +196,49 @@ test("an agent-listed PR is New until seen; the opening thread's project is neve
     resolveProject(tracked({ owner: "x", repo: "y", snapshot: snap({ headRepo: "x/y" }), originProjectId: "notes" }), projects, new Map()),
     null,
   );
+});
+
+test("parses issue links and refs alongside PRs", () => {
+  const text =
+    "Opened https://github.com/peteonrails/voxtype/issues/1271 and https://github.com/peteonrails/voxtype/issues/1271#issuecomment-1 plus https://github.com/o/r/pull/4";
+  assert.deepEqual(findIssueLinks(text), [
+    { owner: "peteonrails", repo: "voxtype", number: 1271, kind: "issue" },
+  ]);
+  assert.deepEqual(parseItemRef("https://github.com/peteonrails/voxtype/issues/1271"), {
+    owner: "peteonrails",
+    repo: "voxtype",
+    number: 1271,
+    kind: "issue",
+  });
+  assert.deepEqual(parseItemRef("https://github.com/peteonrails/voxtype/pull/1256"), {
+    owner: "peteonrails",
+    repo: "voxtype",
+    number: 1256,
+    kind: "pr",
+  });
+  assert.deepEqual(parseItemRef("peteonrails/voxtype#1271", "issue"), {
+    owner: "peteonrails",
+    repo: "voxtype",
+    number: 1271,
+    kind: "issue",
+  });
+  assert.equal(itemUrl({ owner: "peteonrails", repo: "voxtype", number: 1271 }, "issue"), "https://github.com/peteonrails/voxtype/issues/1271");
+  assert.equal(itemUrl({ owner: "peteonrails", repo: "voxtype", number: 1256 }, "pr"), "https://github.com/peteonrails/voxtype/pull/1256");
+});
+
+test("normalize infers kind from legacy stored records and statusOf handles issues", () => {
+  const legacyPr = tracked({ url: "https://github.com/o/r/pull/1" });
+  delete (legacyPr as { kind?: string }).kind;
+  assert.equal(normalize(legacyPr).kind, "pr");
+
+  const legacyIssue = tracked({ url: "https://github.com/o/r/issues/7" });
+  delete (legacyIssue as { kind?: string }).kind;
+  assert.equal(normalize(legacyIssue).kind, "issue");
+
+  const openIssue = snap({ checks: "NONE", reviewDecision: null, mergeable: "UNKNOWN", headRef: "", headRepo: "", otherCommentIds: ["c1"] });
+  assert.equal(statusOf(tracked({ kind: "issue", snapshot: openIssue })), "comments");
+  assert.equal(statusOf(tracked({ kind: "issue", snapshot: openIssue, assessedSignature: signature(openIssue), outcome: "nothing-to-do" })), "waiting-review");
+  assert.equal(statusOf(tracked({ kind: "issue", snapshot: openIssue, assessedSignature: signature(openIssue), outcome: "waiting" })), "waiting-others");
+  assert.equal(statusOf(tracked({ kind: "issue", snapshot: openIssue, assessedSignature: signature(openIssue), outcome: "needs-you" })), "needs-you");
+  assert.equal(statusOf(tracked({ kind: "issue", snapshot: { ...openIssue, state: "CLOSED" } })), "closed");
 });

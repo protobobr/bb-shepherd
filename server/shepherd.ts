@@ -27,15 +27,16 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   describeWake,
-  needsAssessment,
-  questionIn,
-  signature,
+  findIssueLinks,
   findPrLinks,
+  itemUrl,
+  needsAssessment,
   normalize,
   parseRepoMap,
   prId,
-  prUrl,
+  questionIn,
   resolveProject,
+  signature,
   statusOf,
   type Blocked,
   type Outcome,
@@ -55,11 +56,13 @@ export const CHANGED = "prs-changed";
 /** bb thread statuses that mean a turn is running. */
 const BUSY: ReadonlySet<string> = new Set(["active", "starting", "pending", "stopping"]);
 const KEY = "prs";
+const DISCOVERY_KEY = "discoverySince";
 
 export interface EngineSettings extends PromptSettings {
   providerId: string;
   model: string;
   harvestLinks: boolean;
+  autoDiscover: boolean;
   archiveOnMerge: boolean;
   repoProjects: string;
   /** Which shepherd threads appear in bb's main thread list. */
@@ -165,12 +168,14 @@ export function createShepherd(
     });
 
   function blank(ref: PrRef, addedBy: TrackedPr["addedBy"]): TrackedPr {
+    const kind = ref.kind ?? "pr";
     return {
       owner: ref.owner,
       repo: ref.repo,
       number: ref.number,
+      kind,
       id: prId(ref),
-      url: prUrl(ref),
+      url: itemUrl(ref, kind),
       title: `${ref.owner}/${ref.repo}#${ref.number}`,
       addedAt: new Date().toISOString(),
       addedBy,
@@ -179,9 +184,10 @@ export function createShepherd(
       blocked: null,
       originThreadId: null,
       originProjectId: null,
-      seenAt: addedBy === "tool" || addedBy === "harvest" ? null : new Date().toISOString(),
+      // Every newly added PR/issue enters Inbox until the user includes it or moves it to Off.
+      seenAt: null,
       shepherdThreadId: null,
-      // Shepherding starts off: the user turns it on per PR in the panel.
+      // Shepherding/tracking starts off until accepted from Inbox.
       paused: true,
       snapshot: null,
       checkedAt: null,
@@ -214,11 +220,13 @@ export function createShepherd(
 
   const noProject = (pr: TrackedPr): Blocked => ({
     kind: "project",
-    message: `No bb project for ${pr.owner}/${pr.repo}${
-      pr.snapshot !== null && pr.snapshot.headRepo.toLowerCase() !== `${pr.owner}/${pr.repo}`.toLowerCase()
-        ? ` or ${pr.snapshot.headRepo}`
-        : ""
-    }. Pick one for this PR, map the repo in settings, or add the repo as a project.`,
+    message: pr.kind === "issue"
+      ? `No bb project for ${pr.owner}/${pr.repo}. Pick one to start a chat in a checkout.`
+      : `No bb project for ${pr.owner}/${pr.repo}${
+          pr.snapshot !== null && pr.snapshot.headRepo.toLowerCase() !== `${pr.owner}/${pr.repo}`.toLowerCase()
+            ? ` or ${pr.snapshot.headRepo}`
+            : ""
+        }. Pick one for this PR, map the repo in settings, or add the repo as a project.`,
   });
 
   /** Shepherd threads bb says are running a turn right now. */
@@ -272,10 +280,17 @@ export function createShepherd(
       return { pr, added: true };
     });
     if (result.added) {
-      const how = { tool: "by an agent", harvest: "from a link in a conversation", import: "from a GitHub scan", ui: "from the panel", cli: "from the CLI" }[addedBy];
+      const how = {
+        tool: "by an agent",
+        harvest: "from a link in a conversation",
+        import: "from a GitHub scan",
+        discover: "on GitHub",
+        ui: "from the panel",
+        cli: "from the CLI",
+      }[addedBy];
       void history.log(result.pr.id, {
         kind: "listed",
-        text: `Listed ${how}; shepherding off.`,
+        text: `Added ${how}; waiting in Inbox.`,
         ...(origin.threadId === null ? {} : { threadId: origin.threadId }),
       });
     }
@@ -302,20 +317,23 @@ export function createShepherd(
       found.seenAt ??= new Date().toISOString();
     });
     if (pr !== null && before !== paused) {
-      void history.log(id, { kind: paused ? "off" : "on", text: paused ? "Shepherding turned off." : "Shepherding turned on." });
+      const what = pr.kind === "issue" ? "Tracking" : "Shepherding";
+      void history.log(id, { kind: paused ? "off" : "on", text: paused ? `${what} turned off.` : `${what} turned on.` });
     }
     // Turning shepherding on acts on the PR now, not at the next poll.
     if (pr !== null && !paused) void refresh([id]).catch((cause) => bb.log.warn(`check after turning on failed: ${message(cause)}`));
     return pr;
   }
 
-  /** The user opened the PR: it is no longer "New". */
+  /** The user explicitly decided not to include an Inbox item: move it to Off. */
   async function markSeen(id: string): Promise<void> {
     const pr = (await read()).find((candidate) => candidate.id === id);
     if (pr === undefined || pr.seenAt !== null) return;
     await update(id, (found) => {
       found.seenAt ??= new Date().toISOString();
+      found.paused = true;
     });
+    void history.log(id, { kind: "off", text: "Moved from Inbox to Off." });
   }
 
   /** Picks the PR's project by hand; null goes back to automatic matching. */
@@ -476,7 +494,7 @@ export function createShepherd(
       const pr = (await read()).find((candidate) => candidate.id === id);
       if (pr === undefined || pr.snapshot === null || !needsAssessment(pr, pr.snapshot)) return "skipped";
       const snapshot = pr.snapshot;
-      const changes = snapshotChanges(pr.baseline, snapshot);
+      const changes = snapshotChanges(pr.baseline, snapshot, pr.kind);
       const since = pr.assessedAt;
       const cached = await history.read(id);
       const items = cached.github.items.filter((item) => (since === null ? true : item.at > since)).slice(-25);
@@ -511,6 +529,27 @@ export function createShepherd(
         }
         return "quiet";
       }
+      // Issues use wake-on-demand: triage marks them Needs you without
+      // spawning a coding thread or requiring a local checkout.
+      if (pr.kind === "issue") {
+        const note = (result.summary || result.note || "Something changed on this issue.").slice(0, 2000);
+        let updated = false;
+        await update(id, (stored) => {
+          if (stored.snapshot === null || signature(stored.snapshot) !== signature(snapshot)) return;
+          updated = stored.outcome !== "needs-you" || stored.outcomeNote !== note;
+          stored.outcome = "needs-you";
+          stored.outcomeNote = note;
+          stored.outcomeAt = new Date().toISOString();
+          stored.assessedSignature = signature(snapshot);
+          stored.baseline = snapshot;
+          stored.assessedAt = new Date().toISOString();
+          stored.triageError = null;
+        });
+        if (updated) {
+          void history.log(id, { kind: "report", text: `Triage: Needs you: ${note}` });
+        }
+        return "quiet";
+      }
       const claimed = await mutate((prs) => {
         const stored = prs.find((candidate) => candidate.id === id);
         if (stored === undefined || stored.workingSince !== null || stored.paused) return null;
@@ -522,7 +561,7 @@ export function createShepherd(
         result.summary || result.note || "Something changed on this PR.",
         ...changes,
         ...items.map((item) => `${item.actor || "someone"} ${item.kind}: ${item.text}`).slice(-10),
-        ...describeWake(snapshot),
+        ...describeWake(snapshot, pr.kind),
       ];
       void history.log(id, { kind: "report", text: `Triage: escalated${result.note ? `: ${result.note}` : "."}` });
       return (await wake({ pr: claimed.pr, snapshot, reasons, undo: claimed.undo })) ? "woken" : "skipped";
@@ -550,8 +589,40 @@ export function createShepherd(
     });
   }
 
-  /** Polls GitHub for the given PRs (all open ones by default), triages changes, wakes shepherds. */
+  /**
+   * Discovers newly created open PRs and issues authored by the user and puts
+   * them in Inbox (paused, unseen). On first run it only sets the watermark
+   * so historical open PRs/issues do not flood Inbox.
+   */
+  async function discover(): Promise<number> {
+    if (!(await settings()).autoDiscover) return 0;
+    const since = await bb.storage.kv.get<string>(DISCOVERY_KEY);
+    if (!since) {
+      await bb.storage.kv.set(DISCOVERY_KEY, new Date().toISOString());
+      return 0;
+    }
+    const [prs, issues] = await Promise.all([github.myOpenPrs(30), github.myOpenIssues(30)]);
+    const candidates = [...prs, ...issues];
+    let newest = since;
+    for (const item of candidates) {
+      if (item.createdAt && item.createdAt > newest) newest = item.createdAt;
+    }
+    const tracked = new Set((await read()).map((pr) => pr.id));
+    const fresh = candidates.filter((item) => Boolean(item.createdAt && item.createdAt > since) && !tracked.has(prId(item)));
+    // INVARIANT: advance the watermark past processed items so removing an item
+    // from Shepherd never causes the next poll to re-add it to Inbox.
+    if (newest > since) await bb.storage.kv.set(DISCOVERY_KEY, newest);
+    for (const item of fresh) {
+      await add(item, "discover");
+    }
+    return fresh.length;
+  }
+
+  /** Polls GitHub for the given PRs (all open ones by default), discovers new ones, triages changes, wakes shepherds. */
   async function refresh(ids?: string[]): Promise<{ checked: number; woken: number }> {
+    if (ids === undefined) {
+      await discover().catch((cause) => bb.log.warn(`discovery failed: ${message(cause)}`));
+    }
     const all = await read();
     const targets = all.filter((pr) =>
       ids === undefined ? pr.snapshot === null || pr.snapshot.state === "OPEN" : ids.includes(pr.id),
@@ -573,15 +644,22 @@ export function createShepherd(
         }
         pr.error = null;
         if (pr.snapshot?.state === "OPEN" && result.state !== "OPEN") {
-          logs.push([pr.id, { kind: "done", text: result.state === "MERGED" ? "PR merged." : "PR closed." }]);
+          const text = pr.kind === "issue" ? "Issue closed." : result.state === "MERGED" ? "PR merged." : "PR closed.";
+          logs.push([pr.id, { kind: "done", text }]);
         }
         pr.snapshot = result;
         pr.title = result.title;
         if (projects !== null) {
           const project = resolveProject(pr, projects, repoMap);
           pr.resolvedProjectId = project?.id ?? null;
-          if (project === null && pr.shepherdThreadId === null) pr.blocked = noProject(pr);
-          else if (pr.blocked?.kind === "project") pr.blocked = null;
+          // Issues track and triage without needing a local bb project.
+          if (pr.kind === "issue") {
+            if (pr.blocked?.kind === "project") pr.blocked = null;
+          } else if (project === null && pr.shepherdThreadId === null) {
+            pr.blocked = noProject(pr);
+          } else if (pr.blocked?.kind === "project") {
+            pr.blocked = null;
+          }
         }
         // A shepherd that stopped without its idle event reaching us.
         if (pr.workingSince !== null && pr.shepherdThreadId !== null) {
@@ -608,8 +686,8 @@ export function createShepherd(
     let woken = 0;
     for (const pr of await read()) {
       if (!ids2.includes(pr.id) || pr.snapshot === null || !needsAssessment(pr, pr.snapshot)) continue;
-      // Without a project an escalation could not start; the reason is shown.
-      if (pr.blocked?.kind === "project") continue;
+      // Without a project a PR escalation could not start; issues triage anyway.
+      if (pr.kind !== "issue" && pr.blocked?.kind === "project") continue;
       if ((await assess(pr.id)) === "woken") woken += 1;
     }
     return { checked: results.size, woken };
@@ -796,10 +874,19 @@ export function createShepherd(
   }
 
   /**
-   * Asks the PR's shepherd to look again now, even if nothing changed: the
-   * user's way to get a fresh outcome instead of editing state by hand.
+   * Asks the Shepherd to look again now, even if nothing changed: for PRs,
+   * wakes the shepherd thread; for issues, forces a fresh triage pass.
    */
   async function recheck(id: string): Promise<void> {
+    const target = (await read()).find((candidate) => candidate.id === id);
+    if (target?.kind === "issue") {
+      await update(id, (found) => {
+        found.assessedSignature = null;
+      });
+      void history.log(id, { kind: "replied", text: "You asked the shepherd to re-check this issue." });
+      await refresh([id]);
+      return;
+    }
     await refresh([id]);
     const claimed = await mutate((prs) => {
       const pr = prs.find((candidate) => candidate.id === id);
@@ -809,7 +896,7 @@ export function createShepherd(
       if (pr.workingSince !== null) return null;
       const reasons = [
         "The user asked you to re-check this PR now. Look at its current state and report a fresh outcome.",
-        ...describeWake(pr.snapshot),
+        ...describeWake(pr.snapshot, pr.kind),
       ];
       const undo = claim(pr);
       return { pr: { ...pr }, snapshot: pr.snapshot, reasons, undo };
@@ -819,10 +906,10 @@ export function createShepherd(
     await wake(claimed);
   }
 
-  /** Adds PRs the user authored that a thread linked in its last reply. */
+  /** Adds PRs and issues the user authored that a thread linked in its last reply. */
   async function harvest(threadId: string, projectId: string, text: string | null): Promise<void> {
     if (text === null || !(await settings()).harvestLinks) return;
-    const links = findPrLinks(text);
+    const links: PrRef[] = [...findPrLinks(text), ...findIssueLinks(text)];
     if (links.length === 0 || (await isShepherdThread(threadId))) return;
     const tracked = new Set((await read()).map((pr) => pr.id));
     const fresh = links.filter((ref) => !tracked.has(prId(ref)));
@@ -837,10 +924,11 @@ export function createShepherd(
     }
   }
 
-  /** The user's open PRs on GitHub that the Shepherd does not track yet. */
+  /** The user's open PRs and issues on GitHub that the Shepherd does not track yet. */
   async function untracked() {
     const tracked = new Set((await read()).map((pr) => pr.id));
-    return (await github.myOpenPrs()).filter((pr) => !tracked.has(prId(pr)));
+    const [prs, issues] = await Promise.all([github.myOpenPrs(), github.myOpenIssues()]);
+    return [...prs, ...issues].filter((item) => !tracked.has(prId(item)));
   }
 
   /** Opens (or reuses) the PR's shepherd thread for a conversation with the user. */
@@ -890,6 +978,7 @@ export function createShepherd(
     syncVisibility,
     turnEnded,
     harvest,
+    discover,
     untracked,
     openChat,
     find,

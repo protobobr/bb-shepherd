@@ -1,16 +1,18 @@
 ---
 name: shepherd
-description: Manage the pull requests the Shepherd plugin watches. Use when the user asks to shepherd, watch or babysit PRs, to add their existing open PRs, to stop watching a PR, or asks what state their PRs are in.
+description: Manage the pull requests and issues the Shepherd plugin watches. Use when the user asks to shepherd, watch or babysit PRs or issues, to add their existing open PRs/issues, to stop watching one, or asks what state they are in.
 ---
 
 # Shepherd
 
-The Shepherd watches the user's GitHub pull requests. Every 10 minutes it
-checks GitHub; when a watched PR gets failing CI, a conflict, requested
-changes, unresolved review threads or new comments, it wakes that PR's
-shepherd thread (one per PR, in the PR's bb project). The shepherd pushes
-easy fixes itself and asks the user about anything else in that thread.
-The Shepherd page in the left rail shows every watched PR and its status.
+The Shepherd watches the user's GitHub pull requests and raised issues.
+Every 10 minutes it checks GitHub. For watched PRs, when a change happens
+(failing CI, a conflict, requested changes, unresolved review threads or new
+comments), triage decides whether to wake that PR's shepherd thread. For
+watched issues, triage marks replies, questions or state changes as "Needs
+you" without auto-spawning a thread or requiring a local bb project; you can
+open a chat thread on demand to discuss or draft a reply. The Shepherd page
+in the left rail shows every watched PR and issue and its status.
 
 ## Agent tools
 
@@ -18,11 +20,14 @@ The Shepherd page in the left rail shows every watched PR and its status.
   `owner/repo#123`). Call it right after you open a PR, without asking. A
   listed PR is not shepherded until the user turns its switch on in the panel
   (or runs `bb shepherd on <url>`); do not turn it on yourself unless asked.
-- `shepherd_scan_github` — the user's open PRs that are not watched yet. When
-  the user asks to "add my PRs", scan, show the list, and add the ones they
-  want (all of them if they say so).
-- `shepherd_list` — watched PRs and their status.
-- `shepherd_remove_pr` — stop watching a PR.
+- `shepherd_add_issue` — list a GitHub issue you raised in the Shepherd panel
+  (URL or `owner/repo#123`). Call it right after you open an issue, without
+  asking. Tracking stays off until the user turns it on.
+- `shepherd_scan_github` — the user's open PRs and issues that are not
+  watched yet. When the user asks to "add my PRs" or "add my issues", scan,
+  show the list, and add the ones they want (all of them if they say so).
+- `shepherd_list` — watched PRs and issues and their status.
+- `shepherd_remove_pr` — stop watching a PR or issue.
 - `shepherd_report` — only inside a shepherd thread, at the end of a turn.
 
 ## CLI

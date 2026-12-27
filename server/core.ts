@@ -1,12 +1,15 @@
-// server/core.ts — pure Shepherd logic: PR references, snapshots, statuses.
+// server/core.ts — pure Shepherd logic: PR/issue references, snapshots, statuses.
 //
-// What: parses GitHub PR links, decides when a PR must be looked at again,
-// and derives the status the panel shows.
+// What: parses GitHub PR and issue links, decides when a tracked item must
+// be looked at again, and derives the status the panel shows.
 // Why: the poller, the agent tools, link harvesting and the UI all need the
 // same answers, and this is the part worth unit-testing without bb.
 // Design notes:
-// - A PR is identified by "owner/repo#number", lower-cased owner/repo.
-// - Any change on a PR gets assessed: its signature (GitHub's updatedAt,
+// - A PR or issue is identified by "owner/repo#number", lower-cased owner/repo.
+//   GitHub shares one number space per repo across PRs and issues.
+// - Legacy stored records without `kind` default to "pr" (or "issue" when
+//   their URL points at /issues/) inside normalize().
+// - Any change on an item gets assessed: its signature (GitHub's updatedAt,
 //   head commit, CI, review, mergeability, state) is compared with the one
 //   at the last assessment. There is no filter for "changes that matter";
 //   the triage model decides that (server/triage.ts).
@@ -16,6 +19,7 @@
 // Gotchas: GitHub reports `mergeable` as UNKNOWN while it computes it; that
 // is treated as "no conflict" until it settles.
 
+export type ItemKind = "pr" | "issue";
 export type PrState = "OPEN" | "MERGED" | "CLOSED";
 export type ChecksState = "SUCCESS" | "FAILURE" | "PENDING" | "NONE";
 
@@ -23,9 +27,10 @@ export interface PrRef {
   owner: string;
   repo: string;
   number: number;
+  kind?: ItemKind;
 }
 
-/** What one GitHub poll says about a PR. */
+/** What one GitHub poll says about a PR or issue. */
 export interface PrSnapshot {
   title: string;
   url: string;
@@ -35,7 +40,7 @@ export interface PrSnapshot {
   headRef: string;
   /** "owner/repo" the PR's branch lives in: the fork for a fork PR. */
   headRepo: string;
-  /** When anything on the PR last changed; refreshes the cached timeline. */
+  /** When anything on the PR or issue last changed; refreshes the cached timeline. */
   updatedAt: string;
   baseRef: string;
   headSha: string;
@@ -49,16 +54,23 @@ export interface PrSnapshot {
   unresolvedThreadIds: string[];
   /** Ids of conversation comments written by someone other than the viewer. */
   otherCommentIds: string[];
+  /** Labels on the issue/PR (populated for issues). */
+  labels?: string[];
+  /** Why an issue was closed, e.g. COMPLETED or NOT_PLANNED. */
+  stateReason?: string | null;
+  /** Total conversation comment count (populated for issues). */
+  commentCount?: number;
 }
 
 export type Outcome = "fixed" | "needs-you" | "nothing-to-do" | "waiting";
 
 export interface TrackedPr extends PrRef {
+  kind: ItemKind;
   id: string;
   url: string;
   title: string;
   addedAt: string;
-  addedBy: "tool" | "harvest" | "import" | "ui" | "cli";
+  addedBy: "tool" | "harvest" | "import" | "discover" | "ui" | "cli";
   /** Project the user picked for this PR. */
   projectId: string | null;
   /** Project of the thread that opened the PR (context only; never used to pick the checkout). */
@@ -141,10 +153,11 @@ export interface Blocked {
   hostId?: string;
 }
 
-/** Fills fields added after a PR was first stored. */
+/** Fills fields added after a PR or issue was first stored. */
 export function normalize(pr: TrackedPr): TrackedPr {
   return {
     ...pr,
+    kind: pr.kind ?? (/\/issues\/\d+/.test(pr.url ?? "") ? "issue" : "pr"),
     resolvedProjectId: pr.resolvedProjectId ?? null,
     blocked: pr.blocked ?? null,
     workingBy: pr.workingBy ?? null,
@@ -241,6 +254,7 @@ export type Status =
   | "unchecked";
 
 const PR_URL = /https?:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)/g;
+const ISSUE_URL = /https?:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/(\d+)/g;
 
 export function prId(ref: PrRef): string {
   return `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
@@ -250,11 +264,25 @@ export function prUrl(ref: PrRef): string {
   return `https://github.com/${ref.owner}/${ref.repo}/pull/${ref.number}`;
 }
 
+export function itemUrl(ref: PrRef, kind: ItemKind = ref.kind ?? "pr"): string {
+  return `https://github.com/${ref.owner}/${ref.repo}/${kind === "issue" ? "issues" : "pull"}/${ref.number}`;
+}
+
 /** Every distinct GitHub PR linked in `text`, in order of appearance. */
 export function findPrLinks(text: string): PrRef[] {
   const found = new Map<string, PrRef>();
   for (const match of text.matchAll(PR_URL)) {
-    const ref = { owner: match[1]!, repo: match[2]!.replace(/\.git$/, ""), number: Number(match[3]) };
+    const ref: PrRef = { owner: match[1]!, repo: match[2]!.replace(/\.git$/, ""), number: Number(match[3]), kind: "pr" };
+    if (!found.has(prId(ref))) found.set(prId(ref), ref);
+  }
+  return [...found.values()];
+}
+
+/** Every distinct GitHub issue linked in `text`, in order of appearance. */
+export function findIssueLinks(text: string): Array<PrRef & { kind: "issue" }> {
+  const found = new Map<string, PrRef & { kind: "issue" }>();
+  for (const match of text.matchAll(ISSUE_URL)) {
+    const ref = { owner: match[1]!, repo: match[2]!.replace(/\.git$/, ""), number: Number(match[3]), kind: "issue" as const };
     if (!found.has(prId(ref))) found.set(prId(ref), ref);
   }
   return [...found.values()];
@@ -268,6 +296,18 @@ export function parsePrRef(input: string): PrRef | null {
   const short = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#(\d+)$/.exec(trimmed);
   if (short === null) return null;
   return { owner: short[1]!, repo: short[2]!, number: Number(short[3]) };
+}
+
+/** Parses a PR or issue URL, or an "owner/repo#123" shorthand (using defaultKind). */
+export function parseItemRef(input: string, defaultKind: ItemKind = "pr"): (PrRef & { kind: ItemKind }) | null {
+  const trimmed = input.trim();
+  const [prLink] = findPrLinks(trimmed);
+  if (prLink !== undefined) return { ...prLink, kind: "pr" };
+  const [issueLink] = findIssueLinks(trimmed);
+  if (issueLink !== undefined) return issueLink;
+  const short = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#(\d+)$/.exec(trimmed);
+  if (short === null) return null;
+  return { owner: short[1]!, repo: short[2]!, number: Number(short[3]), kind: defaultKind };
 }
 
 /** The repo a git remote URL points to, for matching PRs to bb projects. */
@@ -315,10 +355,14 @@ export function statusOf(pr: TrackedPr): Status {
     // The latest assessment is the state.
     if (pr.outcome === "needs-you") return "needs-you";
     if (pr.outcome === "waiting") return "waiting-others";
+    if (pr.kind === "issue") return "waiting-review";
     if (s.checks === "PENDING") return "ci-running";
     if (s.isDraft) return "draft";
     if (s.reviewDecision === "APPROVED") return "approved";
     if (pr.outcome !== null) return "waiting-review";
+  }
+  if (pr.kind === "issue") {
+    return s.otherCommentIds.length > 0 ? "comments" : "waiting-review";
   }
   // Not assessed yet at this state: what GitHub alone says.
   if (s.checks === "FAILURE") return "ci-failing";
@@ -332,7 +376,12 @@ export function statusOf(pr: TrackedPr): Status {
 }
 
 /** The PR's open problems, one line each, for the shepherd agent. */
-export function describeWake(snapshot: PrSnapshot): string[] {
+export function describeWake(snapshot: PrSnapshot, kind: ItemKind = "pr"): string[] {
+  if (kind === "issue") {
+    return snapshot.otherCommentIds.length > 0
+      ? [`${snapshot.otherCommentIds.length} comment(s) from other people on this issue.`]
+      : [];
+  }
   const lines: string[] = [];
   if (snapshot.checks === "FAILURE") {
     lines.push(`CI is failing at ${snapshot.headSha.slice(0, 8)}: ${snapshot.failingChecks.join(", ") || "unnamed checks"}.`);

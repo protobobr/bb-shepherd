@@ -1,18 +1,18 @@
-// server/github.ts — reads PR state from GitHub through the `gh` CLI.
+// server/github.ts — reads PR and issue state from GitHub through the `gh` CLI.
 //
-// What: one batched GraphQL query for every tracked PR, plus a search for
-// the user's own open PRs.
+// What: one batched GraphQL query for every tracked PR and issue, plus
+// searches for the user's own open PRs and issues.
 // Why: `gh` is already signed in on the bb server host, so the plugin needs
 // no token setting of its own, and one aliased query per poll keeps a
 // 10-minute poll far below GitHub's rate limits.
-// Design notes: PRs are fetched in chunks of 25 aliases; a missing PR (deleted
-// repo, lost access) comes back as an error on that PR alone.
+// Design notes: items are fetched in chunks of 25 aliases; a missing item
+// (deleted repo, lost access) comes back as an error on that item alone.
 // Gotchas: runs `gh` on the bb server host's PATH; set the "gh command"
 // setting when gh lives elsewhere. Comments by the viewer are dropped here
 // so the shepherd's own replies never wake it again (see core.ts).
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { ChecksState, PrRef, PrSnapshot } from "./core.ts";
+import type { ChecksState, ItemKind, PrRef, PrSnapshot } from "./core.ts";
 import { prId } from "./core.ts";
 
 const run = promisify(execFile);
@@ -40,6 +40,14 @@ fragment F on PullRequest {
   comments(last: 50) { nodes { id author { __typename login } } }
 }`;
 
+const ISSUE_FRAGMENT = `
+fragment I on Issue {
+  title url state stateReason updatedAt
+  author { login }
+  labels(first: 20) { nodes { name } }
+  comments(last: 50) { totalCount nodes { id author { __typename login } } }
+}`;
+
 const TIMELINE = `
 fragment T on PullRequest {
   timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT, ISSUE_COMMENT, PULL_REQUEST_REVIEW, LABELED_EVENT,
@@ -59,20 +67,50 @@ fragment T on PullRequest {
   }
 }`;
 
+const ISSUE_TIMELINE = `
+fragment IT on Issue {
+  timelineItems(last: 100, itemTypes: [ISSUE_COMMENT, LABELED_EVENT, CLOSED_EVENT, REOPENED_EVENT, CROSS_REFERENCED_EVENT]) {
+    nodes {
+      __typename
+      ... on IssueComment { id createdAt url body author { login } }
+      ... on LabeledEvent { createdAt actor { login } label { name } }
+      ... on ClosedEvent { createdAt actor { login } }
+      ... on ReopenedEvent { createdAt actor { login } }
+      ... on CrossReferencedEvent {
+        createdAt
+        actor { login }
+        source {
+          __typename
+          ... on PullRequest { number title url state repository { nameWithOwner } }
+          ... on Issue { number title url state repository { nameWithOwner } }
+        }
+      }
+    }
+  }
+}`;
+
 export interface ItemDetail {
   body: string;
   comments: Array<{ path: string; line: number | null; body: string }>;
   files: Array<{ name: string; additions: number; deletions: number }>;
 }
 
+export interface SearchResult extends PrRef {
+  kind: ItemKind;
+  title: string;
+  url: string;
+  createdAt?: string;
+}
+
 export interface GitHub {
   viewer(): Promise<string>;
   fetch(refs: PrRef[]): Promise<Map<string, PrSnapshot | Error>>;
-  /** Raw timelineItems nodes per PR id (parsed in history.ts). */
+  /** Raw timelineItems nodes per item id (parsed in history.ts). */
   timelines(refs: PrRef[]): Promise<Map<string, any[] | Error>>;
   /** Full text of one history item, fetched when the user expands it. */
   detail(ref: PrRef, item: { kind: string; nodeId?: string; sha?: string }): Promise<ItemDetail>;
-  myOpenPrs(): Promise<Array<PrRef & { title: string; url: string }>>;
+  myOpenPrs(limit?: number): Promise<SearchResult[]>;
+  myOpenIssues(limit?: number): Promise<SearchResult[]>;
 }
 
 export function createGitHub(gh: () => string): GitHub {
@@ -139,27 +177,61 @@ export function createGitHub(gh: () => string): GitHub {
     };
   }
 
+  function toIssueSnapshot(node: any, me: string): PrSnapshot {
+    const comments: any[] = node.comments?.nodes ?? [];
+    return {
+      title: String(node.title),
+      url: String(node.url),
+      state: node.state === "OPEN" ? "OPEN" : "CLOSED",
+      isDraft: false,
+      author: String(node.author?.login ?? ""),
+      headRef: "",
+      headRepo: "",
+      updatedAt: String(node.updatedAt ?? ""),
+      baseRef: "",
+      headSha: "",
+      checks: "NONE",
+      failingChecks: [],
+      reviewDecision: null,
+      changesRequestedReviewIds: [],
+      mergeable: "UNKNOWN",
+      unresolvedThreadIds: [],
+      otherCommentIds: comments
+        .filter((c: any) => c.author?.login !== me && !isBot(c.author))
+        .map((c: any) => String(c.id)),
+      labels: (node.labels?.nodes ?? []).map((l: any) => String(l.name)),
+      stateReason: node.stateReason ? String(node.stateReason) : null,
+      commentCount: Number(node.comments?.totalCount ?? comments.length),
+    };
+  }
+
   async function fetch(refs: PrRef[]): Promise<Map<string, PrSnapshot | Error>> {
     const results = new Map<string, PrSnapshot | Error>();
     if (refs.length === 0) return results;
     const me = await viewer();
     for (let start = 0; start < refs.length; start += 25) {
       const chunk = refs.slice(start, start + 25);
+      const hasPr = chunk.some((ref) => (ref.kind ?? "pr") === "pr");
+      const hasIssue = chunk.some((ref) => ref.kind === "issue");
       const body = chunk
-        .map(
-          (ref, i) =>
-            `p${i}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) { pullRequest(number: ${ref.number}) { ...F } }`,
+        .map((ref, i) =>
+          ref.kind === "issue"
+            ? `p${i}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) { issue(number: ${ref.number}) { ...I } }`
+            : `p${i}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) { pullRequest(number: ${ref.number}) { ...F } }`,
         )
         .join("\n");
+      const fragments = `${hasPr ? FRAGMENT : ""}${hasIssue ? ISSUE_FRAGMENT : ""}`;
       try {
-        const out = await graphql(`query {\n${body}\n}\n${FRAGMENT}`);
+        const out = await graphql(`query {\n${body}\n}\n${fragments}`);
         chunk.forEach((ref, i) => {
-          const node = out.data?.[`p${i}`]?.pullRequest;
+          const repo = out.data?.[`p${i}`];
+          const isIssue = ref.kind === "issue";
+          const node = isIssue ? repo?.issue : repo?.pullRequest;
           if (node) {
-            results.set(prId(ref), toSnapshot(node, me));
+            results.set(prId(ref), isIssue ? toIssueSnapshot(node, me) : toSnapshot(node, me));
           } else {
             const error = (out.errors ?? []).find((e: any) => e.path?.[0] === `p${i}`);
-            results.set(prId(ref), new Error(error?.message ?? "GitHub returned no data for this PR"));
+            results.set(prId(ref), new Error(error?.message ?? `GitHub returned no data for this ${isIssue ? "issue" : "PR"}`));
           }
         });
       } catch (cause) {
@@ -175,17 +247,23 @@ export function createGitHub(gh: () => string): GitHub {
     const results = new Map<string, any[] | Error>();
     for (let start = 0; start < refs.length; start += 10) {
       const chunk = refs.slice(start, start + 10);
+      const hasPr = chunk.some((ref) => (ref.kind ?? "pr") === "pr");
+      const hasIssue = chunk.some((ref) => ref.kind === "issue");
       const body = chunk
-        .map(
-          (ref, i) =>
-            `t${i}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) { pullRequest(number: ${ref.number}) { ...T } }`,
+        .map((ref, i) =>
+          ref.kind === "issue"
+            ? `t${i}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) { issue(number: ${ref.number}) { ...IT } }`
+            : `t${i}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) { pullRequest(number: ${ref.number}) { ...T } }`,
         )
         .join("\n");
+      const fragments = `${hasPr ? TIMELINE : ""}${hasIssue ? ISSUE_TIMELINE : ""}`;
       try {
-        const out = await graphql(`query {\n${body}\n}\n${TIMELINE}`);
+        const out = await graphql(`query {\n${body}\n}\n${fragments}`);
         chunk.forEach((ref, i) => {
-          const nodes = out.data?.[`t${i}`]?.pullRequest?.timelineItems?.nodes;
-          results.set(prId(ref), Array.isArray(nodes) ? nodes : new Error("GitHub returned no timeline for this PR"));
+          const repo = out.data?.[`t${i}`];
+          const isIssue = ref.kind === "issue";
+          const nodes = (isIssue ? repo?.issue : repo?.pullRequest)?.timelineItems?.nodes;
+          results.set(prId(ref), Array.isArray(nodes) ? nodes : new Error(`GitHub returned no timeline for this ${isIssue ? "issue" : "PR"}`));
         });
       } catch (cause) {
         for (const ref of chunk) results.set(prId(ref), cause instanceof Error ? cause : new Error(String(cause)));
@@ -229,18 +307,48 @@ export function createGitHub(gh: () => string): GitHub {
     };
   }
 
-  async function myOpenPrs() {
+  async function searchMine(kind: ItemKind, limit = 200): Promise<SearchResult[]> {
     const { stdout } = await run(
       gh(),
-      ["search", "prs", "--author", "@me", "--state", "open", "--limit", "200", "--json", "number,title,url,repository"],
+      [
+        "search",
+        kind === "issue" ? "issues" : "prs",
+        "--author",
+        "@me",
+        "--state",
+        "open",
+        "--sort",
+        "created",
+        "--order",
+        "desc",
+        "--limit",
+        String(limit),
+        "--json",
+        "number,title,url,repository,createdAt",
+      ],
       { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
     );
     const rows: any[] = JSON.parse(stdout);
     return rows.map((row) => {
       const [owner, repo] = String(row.repository.nameWithOwner).split("/");
-      return { owner: owner!, repo: repo!, number: Number(row.number), title: String(row.title), url: String(row.url) };
+      return {
+        owner: owner!,
+        repo: repo!,
+        number: Number(row.number),
+        kind,
+        title: String(row.title),
+        url: String(row.url),
+        ...(row.createdAt ? { createdAt: String(row.createdAt) } : {}),
+      };
     });
   }
 
-  return { viewer, fetch, timelines, detail, myOpenPrs };
+  return {
+    viewer,
+    fetch,
+    timelines,
+    detail,
+    myOpenPrs: (limit) => searchMine("pr", limit),
+    myOpenIssues: (limit) => searchMine("issue", limit),
+  };
 }
